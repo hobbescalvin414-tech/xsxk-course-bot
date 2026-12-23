@@ -355,7 +355,8 @@ test("transient queue failure retries same class while authoritative polling can
 test("authenticated keepalive refreshes selection while waiting for the opening", async () => {
   const harness = buildHarness({
     classes: classCatalog,
-    preopenMs: 1250,
+    // campusTime truncates up to 999 ms. Leave room for three 120 ms heartbeats.
+    preopenMs: 1650,
     onAdd(fields) {
       setTimeout(() => {
         harness.server.selected.add(fields.clazzId);
@@ -542,19 +543,52 @@ test("default burst launches ten immediately and keeps three prioritized", async
   );
 });
 
-test("lost response waits for WebSocket result before considering a retry", async () => {
+test("a timeout requeues at the original priority before the next slot is assigned", async () => {
+  const submitted = [];
+  const harness = buildHarness({
+    classes: classCatalog,
+    async onAdd({ clazzId }) {
+      submitted.push(clazzId);
+      if (submitted.length === 1) {
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        throw new TransportError("ETIMEDOUT");
+      }
+      harness.server.selected.add(clazzId);
+      harness.inbox.publish({ code: 200, data: { operationType: 1, clazzId } });
+      return response(null, 200);
+    },
+  });
+  const engine = new SelectionEngine({
+    client: harness.server,
+    credentials: harness.credentials,
+    gateway: harness.gateway,
+    targets: ["a-primary", "b-primary"].map((clazzId, index) => ({
+      id: clazzId, priority: index + 1, candidates: [{ clazzId, clazzType: "TJKC" }],
+    })),
+    options: {
+      batchName: "batch-main",
+      maxInFlight: 1,
+      initialBurstSize: 1,
+      launchIntervalMs: 0,
+    },
+  });
+  const report = await engine.run();
+  assert.equal(report.status, "completed");
+  assert.deepEqual(submitted, ["a-primary", "a-primary", "b-primary"]);
+  assert.equal(report.targets[0].attempts, 2);
+});
+
+test("a WebSocket success received before HTTP timeout prevents a duplicate retry", async () => {
   let calls = 0;
   const harness = buildHarness({
     classes: classCatalog,
     onAdd(fields) {
       calls += 1;
-      setTimeout(() => {
-        harness.server.selected.add(fields.clazzId);
-        harness.inbox.publish({
-          code: 200,
-          data: { operationType: 1, clazzId: fields.clazzId },
-        });
-      }, 12);
+      harness.server.selected.add(fields.clazzId);
+      harness.inbox.publish({
+        code: 200,
+        data: { operationType: 1, clazzId: fields.clazzId },
+      });
       throw new TransportError("ETIMEDOUT");
     },
   });
@@ -576,6 +610,53 @@ test("lost response waits for WebSocket result before considering a retry", asyn
   assert.equal(report.targets[0].confirmation, "websocket");
   assert.equal(report.targets[0].attempts, 1);
   assert.equal(calls, 1);
+});
+
+test("queue notice alone retries the same class after 500 ms even with a slow status query", async () => {
+  const submissions = [];
+  const harness = buildHarness({
+    classes: classCatalog,
+    onAdd({ clazzId }) {
+      submissions.push({ clazzId, at: Date.now() });
+      const data = { operationType: 1, clazzId };
+      if (submissions.length === 1) {
+        harness.inbox.publish({ code: 200, msg: "已进入选课队列，请稍后", data });
+      } else {
+        harness.server.selected.add(clazzId);
+        harness.inbox.publish({ code: 200, msg: "选课成功", data });
+      }
+      return response(null, 200, "已进入选课队列，请稍后");
+    },
+  });
+  const originalPost = harness.server.postForm.bind(harness.server);
+  let polling = false;
+  let retriedDuringPoll = false;
+  harness.server.postForm = async (endpoint, fields, options) => {
+    if (endpoint === "/elective/select" && submissions.length === 1) {
+      polling = true;
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      polling = false;
+    }
+    if (endpoint === "/elective/clazz/add" && submissions.length === 1) {
+      retriedDuringPoll = polling;
+    }
+    return originalPost(endpoint, fields, options);
+  };
+  const engine = new SelectionEngine({
+    client: harness.server,
+    gateway: harness.gateway,
+    credentials: harness.credentials,
+    options: { batchName: "batch-main", statusPollMs: 100, selectionCacheMs: 0 },
+    targets: [{
+      id: "a", priority: 1,
+      candidates: ["a-primary", "a-backup"].map((clazzId) => ({ clazzId, clazzType: "TJKC" })),
+    }],
+  });
+  const report = await engine.run();
+  assert.deepEqual(submissions.map((s) => s.clazzId), ["a-primary", "a-primary"]);
+  assert.ok(submissions[1].at - submissions[0].at >= 495);
+  assert.equal(retriedDuringPoll, true);
+  assert.equal(report.targets[0].confirmation, "websocket");
 });
 
 test("dropped request retries same class after the uncertain-result window", async () => {

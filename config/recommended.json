@@ -4,8 +4,9 @@
     "maxInFlight": 10,
     "initialBurstSize": 1,
     "launchIntervalMs": 50,
+    "submitTimeoutMs": 500,
     "keepaliveIntervalMs": 60000,
-    "queueWaitMs": 2500,
+    "queueWaitMs": 500,
     "statusPollMs": 400
   },
   "targets": [

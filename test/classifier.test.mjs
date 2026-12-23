@@ -6,6 +6,22 @@ import {
   classifyGatewayFrame,
 } from "../src/classifier.mjs";
 
+test("queue, full, outside the window and closed have distinct outcomes", () => {
+  const data = { clazzId: "x", operationType: "1" };
+  for (const msg of ["已进入选课队列，请稍后", "已进入抢课队列", "排队中，请勿重复选课"]) {
+    assert.equal(classifyAddResponse({ code: "200", msg }).kind, "queued");
+    assert.equal(classifyGatewayFrame({ code: "200", msg, data }).kind, "queued");
+  }
+  for (const msg of ["不在选课时间内", "当前不在抢课时间内"]) {
+    assert.equal(classifyAddResponse({ code: 500, msg }).reason, "not_open");
+    assert.equal(classifyGatewayFrame({ code: 500, msg, data }).kind, "retry_failure");
+  }
+  assert.equal(classifyAddResponse({ code: 500, msg: "本轮次选课已结束" }).kind, "session_ended");
+  assert.equal(classifyAddResponse({ code: 500, msg: "选课队列已满，请稍后" }).kind, "retry");
+  assert.equal(classifyAddResponse({ code: 500, msg: "课程已满，请稍后" }).kind, "candidate_failed");
+  assert.equal(classifyGatewayFrame({ code: 200, msg: "课程已满", data }).kind, "failure");
+});
+
 test("classifies add response branches", () => {
   assert.equal(classifyAddResponse({ code: 200 }).kind, "queued");
   assert.equal(classifyAddResponse({ code: 301 }).kind, "confirm");

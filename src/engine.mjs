@@ -277,6 +277,7 @@ export class SelectionEngine {
       const base = this.#options.websocketBase.replace(/\/+$/, "");
       this.#gateway = new WebSocketGateway({
         url: `${base}/${encodeURIComponent(this.#studentId)}`,
+        now: () => this.#clock.now(),
         onState: (state) => this.#log("websocket", { state }),
       });
       this.#ownsGateway = true;
@@ -653,6 +654,7 @@ export class SelectionEngine {
     let confirmed = false;
     let retryStreak = 0;
     let unknownFailures = 0;
+    let pendingSince;
 
     while (!signal?.aborted && this.#clock.now() <= closeAt) {
       runtime.clazzId = candidate.clazzId;
@@ -676,7 +678,8 @@ export class SelectionEngine {
       }
 
       Object.assign(runtime, metadataFromCatalog(metadata, candidate));
-      if (await this.#isSelected(candidate.clazzId, { force: false, signal })) {
+      if (pendingSince === undefined &&
+          await this.#isSelected(candidate.clazzId, { force: false, signal })) {
         return { kind: "selected", confirmation: "selection" };
       }
 
@@ -688,25 +691,60 @@ export class SelectionEngine {
       };
       if (confirmed) fields.isConfirm = "1";
 
-      const releaseRequest = await this.#requestGate.acquire(
-        target.priority,
-        signal,
-      );
-      const submittedAt = this.#clock.now();
-      runtime.attempts += 1;
+      let submittedAt = pendingSince;
+      pendingSince = undefined;
       let action;
       try {
-        let response;
-        try {
-          response = await this.#client.postForm(
-            "/elective/clazz/add",
-            fields,
-            { signal },
-          );
-        } finally {
-          releaseRequest();
+        let turn = this.#requestGate.acquire(target.priority, signal);
+        for (;;) {
+          const releaseRequest = await turn;
+          try {
+            if (signal?.aborted) throw abortError(signal);
+            if (this.#clock.now() > closeAt) {
+              return { kind: "session_ended", reason: "batch_closed" };
+            }
+            if (this.#selection.has(candidate.clazzId)) {
+              return { kind: "selected", confirmation: "selection" };
+            }
+            // A reply to any timed-out attempt can arrive while the retry is queued.
+            if (submittedAt !== undefined &&
+                this.#gateway.inbox.peek?.(candidate.clazzId, submittedAt)) {
+              action = { kind: "queued" };
+              break;
+            }
+            submittedAt ??= this.#clock.now();
+            runtime.attempts += 1;
+            const response = await this.#client.postForm(
+              "/elective/clazz/add",
+              fields,
+              { signal, timeoutMs: this.#options.submitTimeoutMs },
+            );
+            action = classifyAddResponse(response);
+            if (this.#gateway.inbox.peek?.(candidate.clazzId, submittedAt)?.kind === "success") {
+              return { kind: "selected", confirmation: "websocket" };
+            }
+            break;
+          } catch (error) {
+            if (isAbort(error, signal) || !(error instanceof TransportError) ||
+                error.code !== "ETIMEDOUT") throw error;
+            this.#log("submit_result", {
+              targetId: target.id,
+              clazzId: candidate.clazzId,
+              attempt: runtime.attempts,
+              kind: "timeout_requeued",
+              reason: error.code,
+            });
+            // releaseRequest drains synchronously. Register the retry before handing off.
+            turn = this.#requestGate.acquire(target.priority, signal);
+          } finally {
+            releaseRequest();
+          }
+          // Share one background check across timeouts without delaying the next turn.
+          if (!this.#selectionPromise &&
+              this.#clock.now() - this.#selectionFetchedAt >= this.#options.statusPollMs) {
+            void this.#refreshSelection({ signal }).catch(() => {});
+          }
         }
-        action = classifyAddResponse(response);
         this.#log("submit_result", {
           targetId: target.id,
           clazzId: candidate.clazzId,
@@ -737,22 +775,17 @@ export class SelectionEngine {
         action.kind === "ambiguous_transport"
       ) {
         retryStreak = 0;
-        unknownFailures = 0;
         const outcome = await this.#waitForOutcome({
           clazzId: candidate.clazzId,
           submittedAt,
+          closeAt,
           signal,
         });
         if (outcome.kind === "selected") {
           return { kind: "selected", confirmation: "selection" };
         }
         if (outcome.kind === "success") {
-          return {
-            kind: "selected",
-            confirmation: outcome.operationType === 1 && outcome.code === 200
-              ? "websocket"
-              : "websocket_ambiguous",
-          };
+          return { kind: "selected", confirmation: "websocket" };
         }
         if (outcome.kind === "session_ended") {
           return { kind: "session_ended", reason: "session_ended" };
@@ -763,7 +796,8 @@ export class SelectionEngine {
             clazzId: candidate.clazzId,
             reason: safeMessage(outcome.message) || "transient",
           });
-          await delay(this.#retryDelay(true), signal);
+          await delay(outcome.reason === "not_open"
+            ? this.#options.notOpenRetryMs : this.#retryDelay(true), signal);
           continue;
         }
         if (outcome.kind === "failure") {
@@ -776,6 +810,9 @@ export class SelectionEngine {
           };
         }
         if (outcome.kind === "ambiguous") {
+          if (await this.#isSelected(candidate.clazzId, { force: true, signal })) {
+            return { kind: "selected", confirmation: "selection" };
+          }
           unknownFailures += 1;
           if (unknownFailures >= this.#options.unknownRetryLimit) {
             return { kind: "candidate_failed", reason: "ambiguous_result_limit" };
@@ -784,21 +821,12 @@ export class SelectionEngine {
           continue;
         }
         if (outcome.kind === "timeout") {
-          if (await this.#isSelected(candidate.clazzId, { force: true, signal })) {
-            return { kind: "selected", confirmation: "selection" };
-          }
+          pendingSince = submittedAt;
           this.#log("queue_timeout_retry", {
             targetId: target.id,
             clazzId: candidate.clazzId,
-            reason:
-              action.kind === "ambiguous_transport"
-                ? action.reason
-                : "queue_timeout",
+            reason: action.reason ?? "queue_timeout",
           });
-          await this.#refreshCatalog({
-            signal,
-            minIntervalMs: this.#options.catalogRefreshMinMs,
-          }).catch(() => null);
           continue;
         }
       }
@@ -880,13 +908,17 @@ export class SelectionEngine {
     );
   }
 
-  async #waitForOutcome({ clazzId, submittedAt, signal }) {
+  async #waitForOutcome({ clazzId, submittedAt, closeAt, signal }) {
     const deadline = this.#clock.now() + this.#options.queueWaitMs;
     while (!signal?.aborted) {
-      const remaining = deadline - this.#clock.now();
+      const now = this.#clock.now();
+      const cached = this.#gateway.inbox.peek?.(clazzId, submittedAt);
+      if (cached) return cached;
+      if (this.#selection.has(clazzId)) return { kind: "selected" };
+      if (now >= closeAt) return { kind: "session_ended" };
+      const remaining = deadline - now;
       if (remaining <= 0) return { kind: "timeout" };
-
-      const waitMs = Math.min(this.#options.statusPollMs, remaining);
+      const waitMs = Math.min(Math.max(1, this.#options.statusPollMs), remaining, closeAt - now);
       const result = await this.#gateway.inbox.waitFor(clazzId, {
         after: submittedAt,
         timeoutMs: waitMs,
@@ -894,9 +926,9 @@ export class SelectionEngine {
       });
       if (result) return result;
 
-      if (await this.#isSelected(clazzId, { force: false, signal })) {
-        return { kind: "selected" };
-      }
+      // A slow list query must not extend the result deadline. Retries check
+      // the shared cache and late frames again when they receive a slot.
+      if (!this.#selectionPromise) void this.#refreshSelection({ signal }).catch(() => {});
     }
     throw abortError(signal);
   }

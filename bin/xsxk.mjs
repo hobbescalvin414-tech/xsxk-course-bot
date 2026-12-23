@@ -371,6 +371,8 @@ function summarizePlan(plan) {
       maxInFlight: plan.options.maxInFlight,
       initialBurstSize: plan.options.initialBurstSize,
       launchIntervalMs: plan.options.launchIntervalMs,
+      submitTimeoutMs: plan.options.submitTimeoutMs,
+      queueWaitMs: plan.options.queueWaitMs,
     },
     keepaliveIntervalMs: plan.options.keepaliveIntervalMs,
     targets: plan.targets.map((target) => ({
@@ -527,15 +529,22 @@ function createRunMonitor(runtime, plan) {
         await flush();
         return;
       }
+      if (event.type === "queue_retry" || event.type === "queue_timeout_retry") {
+        const target = targets.get(event.targetId);
+        if (target) {
+          target.status = "active";
+          target.lastKind = event.type;
+          target.reason = event.reason;
+          schedule();
+        }
+        return;
+      }
       if (event.type === "submit_result") {
         const target = targets.get(event.targetId);
         if (target) {
           const previousKey = `${target.status}:${target.lastKind}:${target.reason}`;
-          if (["waiting", "switching"].includes(target.status)) {
-            target.status = event.kind === "queued" ? "queued" : "active";
-          } else if (event.kind === "queued") {
-            target.status = "queued";
-          }
+          target.status = event.kind === "queued" ? "queued"
+            : event.reason === "not_open" ? "waiting" : "active";
           target.clazzId = event.clazzId;
           target.attempts = Math.max(target.attempts, event.attempt ?? 0);
           target.lastKind = event.kind ?? null;

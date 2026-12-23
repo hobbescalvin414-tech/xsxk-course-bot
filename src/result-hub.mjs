@@ -21,6 +21,8 @@ export class ResultInbox {
     if (!result || result.kind === "unrelated") return null;
 
     const stamped = { ...result, receivedAt: this.#now() };
+    // Queue progress is not a final reply and must not hide one in the cache.
+    if (stamped.kind === "queued") return stamped;
     const history = this.#recent.get(stamped.clazzId) ?? [];
     history.push(stamped);
     if (history.length > 20) history.splice(0, history.length - 20);
@@ -40,13 +42,15 @@ export class ResultInbox {
     return stamped;
   }
 
+  peek(clazzId, after = 0) {
+    return this.#recent.get(String(clazzId))?.findLast((item) => item.receivedAt >= after);
+  }
+
   waitFor(clazzId, { after = 0, timeoutMs = Infinity, signal } = {}) {
     clazzId = String(clazzId);
     if (signal?.aborted) return Promise.reject(abortError(signal));
 
-    const existing = (this.#recent.get(clazzId) ?? []).find(
-      (item) => item.receivedAt >= after,
-    );
+    const existing = this.peek(clazzId, after);
     if (existing) return Promise.resolve(existing);
 
     return new Promise((resolve, reject) => {

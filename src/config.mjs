@@ -102,11 +102,12 @@ export const DEFAULT_OPTIONS = Object.freeze({
   maxInFlight: 10,
   initialBurstSize: 10,
   launchIntervalMs: 50,
+  submitTimeoutMs: 500,
   notOpenRetryMs: 40,
   retryIntervalMs: 150,
   retryMaxIntervalMs: 1000,
   unknownRetryLimit: 6,
-  queueWaitMs: 2500,
+  queueWaitMs: 500,
   statusPollMs: 400,
   selectionCacheMs: 150,
   refreshBeforeOpenMs: 1200,
@@ -121,7 +122,7 @@ export const DEFAULT_OPTIONS = Object.freeze({
 
 export function normalizeOptions(options = {}) {
   const merged = { ...DEFAULT_OPTIONS, ...options };
-  for (const key of ["maxInFlight", "initialBurstSize"]) {
+  for (const key of ["maxInFlight", "initialBurstSize", "submitTimeoutMs"]) {
     const value = Number(merged[key]);
     if (!Number.isInteger(value) || value < 1) {
       throw new TypeError(`${key} must be a positive integer`);
