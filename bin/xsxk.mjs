@@ -377,6 +377,7 @@ function summarizePlan(plan) {
       firstCourseLeadMs: plan.options.firstCourseLeadMs,
     },
     keepaliveIntervalMs: plan.options.keepaliveIntervalMs,
+    syncWindowsTime: plan.options.syncWindowsTime,
     finalKeepaliveBeforeOpenMs: plan.options.finalKeepaliveBeforeOpenMs,
     targets: plan.targets.map((target) => ({
       id: target.id,
@@ -493,6 +494,16 @@ function createRunMonitor(runtime, plan) {
 
   return {
     async handle(event) {
+      if (event.type === "system_clock") {
+        progress.systemClock = { status: event.status, at: event.at };
+        schedule();
+        return;
+      }
+      if (event.type === "clock_calibrated") {
+        progress.serverClock = { samples: event.samples, offsetMs: event.offsetMs };
+        schedule();
+        return;
+      }
       if (event.type === "prepared") {
         progress.phase = "waiting";
         progress.batchName = event.batchName;
@@ -607,6 +618,10 @@ function eventLogger(targetNames, emit, showHuman) {
     if (event.type === "prepared") {
       humanLog(`轮次：${event.batchName}；开课：${formatCampusTime(event.opensAt)}`);
       humanLog(`目标 ${event.targetCount} 门，时钟偏差 ${event.clockOffsetMs} ms`);
+    } else if (event.type === "system_clock") {
+      if (event.status === "syncing") humanLog("正在同步 Windows 时间，请留意系统授权提示");
+      else if (event.status === "ok") humanLog("Windows 时间同步完成");
+      else humanLog(`Windows 对时未完成（${event.status}），跳过首门试选`);
     } else if (event.type === "clock_calibrated") {
       humanLog(`开选前校时：${event.samples} 次有效采样，服务器相对本机 ${event.offsetMs} ms`);
     } else if (event.type === "first_course_start") {

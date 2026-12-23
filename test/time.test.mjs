@@ -18,3 +18,14 @@ test("server clock compensates for network midpoint offset", () => {
   assert.deepEqual(result, { offsetMs: 5_000, roundTripMs: 200 });
   assert.equal(clock.now(), 15_000);
 });
+
+test("system time changes do not double-count the original server offset", () => {
+  let local = 10000;
+  const clock = new ServerClock({ localNow: () => local, offsetMs: 1500 });
+  clock.holdServerTime();
+  local += 1500;
+  assert.ok(Math.abs(clock.now() - 11500) < 100);
+  clock.sync(11550, local, local);
+  assert.equal(clock.offsetMs, 50);
+  assert.equal(clock.now(), 11550);
+});

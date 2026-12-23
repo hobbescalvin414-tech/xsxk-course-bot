@@ -84,6 +84,10 @@ function createEventLogger(targetNames) {
       log(`目标 ${event.targetCount} 门，时钟偏差 ${event.clockOffsetMs} ms`);
       return;
     }
+    if (event.type === "system_clock") {
+      log(`Windows 对时状态：${event.status}`);
+      return;
+    }
     if (event.type === "websocket_ready") {
       log(event.opened ? "结果 WebSocket 已连接" : "WebSocket 暂未连接，将靠状态轮询兜底");
       return;

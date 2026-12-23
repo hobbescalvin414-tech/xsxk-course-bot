@@ -351,13 +351,15 @@ test("transient queue failure retries same class while authoritative polling can
   assert.equal(report.targets[0].switches, 0);
 });
 
-async function preopenTrace(leadMs, failFinal = false) {
+async function preopenTrace(leadMs, failFinal = false, sync = null) {
   const openAt = Math.ceil(Date.now() / 1000) * 1000;
   let now = openAt - leadMs;
   const clock = {
     now: () => now,
     offsetMs: 0,
-    sync() {},
+    sync() {
+      if (sync) this.offsetMs = now === openAt - leadMs ? 1560 : sync.offset;
+    },
     async waitUntil(time) { now = Math.max(now, time); },
   };
   const harness = buildHarness({
@@ -378,6 +380,13 @@ async function preopenTrace(leadMs, failFinal = false) {
     const original = harness.server[method].bind(harness.server);
     harness.server[method] = (endpoint, ...args) => {
       calls.push({ endpoint, remaining: openAt - now });
+      if (sync?.stall && endpoint === "/web/now" &&
+          calls.filter(c => c.endpoint === "/web/now").length > 1) {
+        return new Promise(() => {});
+      }
+      if (sync?.failSamples && endpoint === "/web/now" && now > openAt - leadMs) {
+        throw new TransportError("ETIMEDOUT");
+      }
       if (failFinal && endpoint === "/elective/select" && openAt - now === 40000) {
         throw new TransportError("ETIMEDOUT");
       }
@@ -387,11 +396,20 @@ async function preopenTrace(leadMs, failFinal = false) {
   const engine = new SelectionEngine({
     client: harness.server,
     credentials: harness.credentials,
+    async syncSystemTime() {
+      calls.push({ endpoint: "Windows", remaining: openAt - now });
+      if (!sync || sync.failed) throw new Error("not authorized");
+      return "ok";
+    },
     targets: [
+      ...(sync ? [{
+        id: "course-a", name: "A", priority: 1,
+        candidates: [{ clazzId: "a-primary", clazzType: "TJKC" }],
+      }] : []),
       {
         id: "course-b",
         name: "课程乙",
-        priority: 1,
+        priority: sync ? 2 : 1,
         candidates: [{ clazzId: "b-primary", clazzType: "TJKC" }],
       },
     ],
@@ -401,6 +419,9 @@ async function preopenTrace(leadMs, failFinal = false) {
     options: {
       batchName: "2026-2027学年春季学期预选课",
       launchIntervalMs: 0,
+      syncWindowsTime: Boolean(sync),
+      firstCourseIntervalMs: 300,
+      firstCourseLeadMs: 100,
       queueWaitMs: 80,
       statusPollMs: 10,
       gatewayOpenWaitMs: 10,
@@ -413,8 +434,38 @@ async function preopenTrace(leadMs, failFinal = false) {
   assert.equal(calls.filter((c) => c.endpoint === "/elective/clazz/list").length, 1);
   const heartbeats = harness.logs.filter((e) => e.type === "keepalive");
   const reads = calls.filter((c) => c.endpoint === "/elective/select" && c.remaining > 0);
-  return { heartbeats, reads: reads.map((c) => c.remaining), calls };
+  return { heartbeats, reads: reads.map((c) => c.remaining), calls, logs: harness.logs };
 }
+
+test("Windows sync at T-60 keeps both heartbeats and uses the new server offset", async () => {
+  const { reads, calls, logs } = await preopenTrace(120000, false, { offset: 100 });
+  assert.deepEqual(calls.filter(c => c.endpoint === "Windows").map(c => c.remaining), [60000]);
+  assert.deepEqual(reads, [120000, 60000, 40000]);
+  assert.deepEqual(calls.filter(c => c.endpoint === "/web/now").map(c => c.remaining),
+    [120000, 20000, 20000, 20000]);
+  assert.equal(logs.some(e => e.type === "first_course_start"), false);
+  assert.ok(calls.filter(c => c.endpoint === "/elective/clazz/add").every(c => c.remaining <= 0));
+});
+
+test("only a fresh positive offset above the threshold permits probing", async () => {
+  const { logs } = await preopenTrace(90000, false, { offset: 1560 });
+  assert.equal(logs.find(e => e.type === "first_course_start").windowMs, 1460);
+  for (const config of [{ offset: -5000 }, { offset: 500, failed: true },
+    { offset: 500, failSamples: true }, { offset: 500, late: true }]) {
+    const result = await preopenTrace(config.late ? 45000 : 90000, false, config);
+    assert.equal(result.logs.some(e => e.type === "first_course_start"), false);
+    assert.equal(result.calls.filter(c => c.endpoint === "Windows").length, config.late ? 0 : 1);
+    assert.equal(result.reads.at(-1), 40000);
+  }
+});
+
+test("a stalled sample cannot hold up dispatch and no resampling starts inside T-15", async () => {
+  const stalled = await preopenTrace(15200, false, { stall: true });
+  assert.equal(stalled.logs.find(e => e.type === "clock_calibrated").samples, 0);
+  const late = await preopenTrace(14999);
+  assert.equal(late.calls.filter(c => c.endpoint === "/web/now").length, 1);
+  assert.equal(late.logs.find(e => e.type === "clock_calibrated").samples, 0);
+});
 
 test("five-minute wait keeps alive every 60 s, once at T-40, then only checks time", async () => {
   const { heartbeats, reads, calls } = await preopenTrace(300000);
@@ -639,11 +690,42 @@ test("not-open keeps probing until the first course is confirmed", async () => {
       return response();
     },
   });
-  assert.equal(logs.find((e) => e.type === "clock_calibrated").samples, 3);
+  assert.equal(logs.find((e) => e.type === "clock_calibrated").samples, 0);
   assert.deepEqual(submitted.map((s) => s.id), ["a-primary", "a-primary", "b-primary"]);
   assert.ok(retrySentAt - firstSentAt >= 300);
   assert.ok(submitted[2].elapsed < 1260);
   assert.equal(logs.find((e) => e.type === "first_course_release").selected, true);
+});
+
+test("negative offset skips probing and each not-open HTTP response waits 400 ms", async () => {
+  const { submitted, logs } = await runFirstCourseScenario({
+    offset: -5000, untilOpen: 50,
+    onAdd(id, attempt, confirm) {
+      if (id === "a-primary" && attempt === 1) return response(null, 500, "尚未开始");
+      confirm(id);
+      return response();
+    },
+  });
+  assert.equal(logs.some((e) => e.type === "first_course_start"), false);
+  assert.deepEqual(submitted.map((s) => s.id), ["a-primary", "b-primary", "a-primary"]);
+  assert.ok(submitted[2].elapsed - submitted[0].elapsed >= 400);
+});
+
+test("an immediate not-open frame after admission uses the regular 400 ms delay", async () => {
+  const { submitted, logs } = await runFirstCourseScenario({
+    offset: 1560, untilOpen: 50,
+    onAdd(id, attempt, confirm, inbox) {
+      if (attempt === 1) {
+        inbox.publish({ code: 500, msg: "尚未开始", data: { operationType: 1, clazzId: id } });
+        return response(null, 200, "已进入选课队列");
+      }
+      confirm(id);
+      return response();
+    },
+  });
+  assert.equal(logs.find((e) => e.type === "first_course_release").reason, "queued");
+  assert.deepEqual(submitted.map((s) => s.id), ["a-primary", "b-primary", "a-primary"]);
+  assert.ok(submitted[2].elapsed - submitted[0].elapsed >= 400);
 });
 
 test("HTTP queue acknowledgement releases the next course before confirmation", async () => {

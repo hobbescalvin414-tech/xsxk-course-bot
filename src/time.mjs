@@ -48,6 +48,7 @@ export function delay(milliseconds, signal) {
 export class ServerClock {
   #localNow;
   #offsetMs;
+  #anchor;
 
   constructor({ localNow = Date.now, offsetMs = 0 } = {}) {
     this.#localNow = localNow;
@@ -55,16 +56,27 @@ export class ServerClock {
   }
 
   get offsetMs() {
+    if (this.#anchor) return this.now() - this.#localNow();
     return this.#offsetMs;
   }
 
+  // A Windows time adjustment must not be added to the old server offset.
+  // Measure elapsed time independently until the next server sample.
+  holdServerTime() {
+    this.#anchor = { server: this.now(), tick: performance.now() };
+  }
+
   now() {
+    if (this.#anchor) {
+      return this.#anchor.server + Math.floor(performance.now() - this.#anchor.tick);
+    }
     return this.#localNow() + this.#offsetMs;
   }
 
   sync(serverTime, requestStartedAt, requestFinishedAt = this.#localNow()) {
     const serverMilliseconds = parseServerTime(serverTime).getTime();
     const midpoint = (requestStartedAt + requestFinishedAt) / 2;
+    this.#anchor = undefined;
     this.#offsetMs = Math.round(serverMilliseconds - midpoint);
     return {
       offsetMs: this.#offsetMs,

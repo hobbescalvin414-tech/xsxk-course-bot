@@ -104,8 +104,9 @@ export const DEFAULT_OPTIONS = Object.freeze({
   launchIntervalMs: 50,
   submitTimeoutMs: 500,
   firstCourseIntervalMs: 0,
-  firstCourseLeadMs: 300,
-  notOpenRetryMs: 40,
+  firstCourseLeadMs: 100,
+  syncWindowsTime: false,
+  notOpenRetryMs: 400,
   retryIntervalMs: 150,
   retryMaxIntervalMs: 1000,
   unknownRetryLimit: 6,
@@ -124,6 +125,9 @@ export const DEFAULT_OPTIONS = Object.freeze({
 
 export function normalizeOptions(options = {}) {
   const merged = { ...DEFAULT_OPTIONS, ...options };
+  if (typeof merged.syncWindowsTime !== "boolean") {
+    throw new TypeError("syncWindowsTime must be a boolean");
+  }
   for (const key of ["maxInFlight", "initialBurstSize", "submitTimeoutMs"]) {
     const value = Number(merged[key]);
     if (!Number.isInteger(value) || value < 1) {

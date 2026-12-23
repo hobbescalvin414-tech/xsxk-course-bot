@@ -35,6 +35,9 @@ CLI 从选课页面取得登录令牌和轮次编号，向学校验证后保存�
 
 ## 保活与恢复
 
+- Windows 系统对时由计划的 `options.syncWindowsTime` 控制，公开示例默认关闭。开启后，提前提醒用户在距开放 60 秒时留意 Windows 授权提示。程序仅为启动时间服务和同步系统时间申请权限，用户需在 10 秒内确认。错过或取消后跳过首门试选，正常调度继续。
+- 距开放 20 秒时开始最后一轮服务器校时，距开放 15 秒时截止。用离线状态里的 `process.progress.systemClock` 和 `process.progress.serverClock` 查看对时结果。服务器领先超过 `firstCourseLeadMs`（默认 100 毫秒）才有首门试选窗口。首门入队就放行其余课程，继续跟踪最终结果。正式调度中收到“尚未开始”时，各门课独立等待 `notOpenRetryMs`（默认 400 毫秒）再重试。
+
 - 已启动 `run` 时，默认每 60 秒查询一次已选列表，按校准后的服务器时间在开选前 40 秒做最后一次保活。此后到开放前只校时，回显连接保留心跳。监看用 `status --offline --json`，避免额外触发登录验证和课表查询。独立 `keepalive` 不按开选时间自动停止。
 
 - 先看 `status`。若 `running=true`，选课进程自行保活。若 `keepalive.active=true`，沿用已有保活进程。只测一次可用 `node bin/xsxk.mjs keepalive --once --json`。

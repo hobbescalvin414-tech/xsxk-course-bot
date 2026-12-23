@@ -9,6 +9,10 @@ import {
 import { responseRequiresLogin, responseSucceeded, TransportError } from "./http-client.mjs";
 import { WebSocketGateway } from "./result-hub.mjs";
 import { delay, parseServerTime, ServerClock } from "./time.mjs";
+import { syncWindowsTime } from "./windows-time.mjs";
+
+const FINAL_CLOCK_START_MS = 20000;
+const FINAL_CLOCK_CUTOFF_MS = 15000;
 
 function abortError(signal) {
   const reason = signal?.reason;
@@ -84,12 +88,14 @@ export class SelectionEngine {
   #batch = null;
   #studentId = null;
   #requestGate;
+  #syncWindowsTime;
 
   constructor({
     client,
     credentials,
     targets,
     clock = new ServerClock(),
+    syncSystemTime = syncWindowsTime,
     gateway = null,
     options = {},
     logger = () => {},
@@ -109,6 +115,7 @@ export class SelectionEngine {
       maxInFlight: this.#options.maxInFlight,
     });
     this.#clock = clock;
+    this.#syncWindowsTime = syncSystemTime;
     this.#logger = typeof logger === "function" ? logger : () => {};
     this.#injectedGateway = gateway;
   }
@@ -177,6 +184,7 @@ export class SelectionEngine {
     let response = await request();
     if (responseRequiresLogin(response)) {
       await this.#credentials.get({ forceRefresh: true });
+      signal?.throwIfAborted();
       response = await request();
     }
     if (!responseSucceeded(response) || response.data?.currentTime == null) {
@@ -188,39 +196,55 @@ export class SelectionEngine {
     return { time, startedAt, finishedAt, rtt: finishedAt - startedAt };
   }
 
-  async #syncClock(signal, openAt) {
+  async #calibrateBeforeOpen(signal, openAt) {
     const samples = [];
-    const preopen = openAt !== undefined;
-    if (preopen && this.#clock.now() < openAt - 1800) {
-      await this.#clock.waitUntil(openAt - 1800, { signal });
+    const cutoff = openAt - FINAL_CLOCK_CUTOFF_MS;
+    if (this.#clock.now() < openAt - FINAL_CLOCK_START_MS) {
+      await this.#clock.waitUntil(openAt - FINAL_CLOCK_START_MS, { signal });
     }
-    for (let i = 0; i < (preopen ? 3 : 1); i++) {
+    for (let i = 0; i < 3; i++) {
       if (i > 0) {
-        if (openAt - this.#clock.now() < 500) break;
+        if (cutoff - this.#clock.now() < 350) break;
         await delay(300, signal);
       }
-      const budget = preopen ? Math.floor(openAt - this.#clock.now() - 100) : undefined;
-      if (preopen && budget < 50) break;
+      const budget = Math.min(400, Math.floor(cutoff - this.#clock.now()));
+      if (budget < 50) break;
+      // Bound the whole sample, including credential refresh and any auth retry.
+      const controller = new AbortController();
+      const sampleSignal = AbortSignal.any([signal, controller.signal]);
+      let timer;
       try {
-        samples.push(await this.#clockSample(signal, preopen ? Math.min(400, budget) : undefined));
+        const timeout = new Promise((resolve) => {
+          timer = setTimeout(() => {
+            resolve(null);
+            controller.abort();
+          }, budget);
+        });
+        const sample = await Promise.race([this.#clockSample(sampleSignal, budget), timeout]);
+        signal.throwIfAborted();
+        if (sample && this.#clock.now() < cutoff) samples.push(sample);
       } catch (error) {
-        if (!preopen || isAbort(error, signal)) throw error;
+        if (signal.aborted) throw error;
+      } finally {
+        clearTimeout(timer);
       }
     }
-    // Keep the clock from prepare() if there is no time for another sample.
+    // Keep the running server clock if the final sample window was missed.
     if (!samples.length) {
       this.#log("clock_calibrated", { samples: 0, offsetMs: this.#clock.offsetMs });
-      return;
+      return false;
     }
     const best = samples.sort((a, b) => a.rtt - b.rtt)[0];
     this.#clock.sync(best.time, best.startedAt, best.finishedAt);
-    if (preopen) this.#log("clock_calibrated", {
+    this.#log("clock_calibrated", {
       samples: samples.length, offsetMs: this.#clock.offsetMs, roundTripMs: best.rtt,
     });
+    return true;
   }
 
   async prepare() {
-    await this.#syncClock();
+    const initial = await this.#clockSample();
+    this.#clock.sync(initial.time, initial.startedAt, initial.finishedAt);
 
     const student = await this.#readUser();
     if (!student) throw new Error("Student profile response was empty");
@@ -426,24 +450,49 @@ export class SelectionEngine {
     }
   }
 
-  async #preopenKeepalive(openAt, signal) {
-    const { keepaliveIntervalMs: interval, finalKeepaliveBeforeOpenMs: lead } = this.#options;
-    if (!interval) return;
-    const finalAt = openAt - lead;
-    let nextAt = this.#clock.now() + interval;
-    while (nextAt < finalAt) {
-      await this.#clock.waitUntil(nextAt, { signal });
-      if (this.#clock.now() >= finalAt) break;
-      await this.#keepalive(signal, false);
-      nextAt += interval;
-      if (nextAt <= this.#clock.now()) nextAt = this.#clock.now() + interval;
+  async #adjustSystemClock(signal) {
+    this.#clock.holdServerTime?.();
+    this.#log("system_clock", { status: "syncing" });
+    let status;
+    try {
+      status = await this.#syncWindowsTime(signal);
+    } catch {
+      status = "failed";
     }
-    // A late start has already loaded the plan in prepare(). Do not catch up
-    // on a missed heartbeat during the time-only window.
-    if (!lead || this.#clock.now() > finalAt) return;
-    await this.#clock.waitUntil(finalAt, { signal });
-    if (this.#clock.now() < openAt && this.#clock.now() - finalAt < 1000) {
-      await this.#keepalive(signal, true);
+    this.#log("system_clock", { status });
+    return status === "ok";
+  }
+
+  async #waitBeforeOpen(openAt, signal) {
+    const { keepaliveIntervalMs: interval, finalKeepaliveBeforeOpenMs: lead } = this.#options;
+    const cutoff = openAt - lead;
+    const start = this.#clock.now();
+    let syncAt = this.#options.syncWindowsTime ? openAt - 60000 : Infinity;
+    let syncResult = !this.#options.syncWindowsTime;
+    if (start > syncAt) {
+      syncAt = Infinity;
+      this.#log("system_clock", { status: "missed" });
+    }
+    let finalAt = interval && lead && start <= cutoff ? cutoff : Infinity;
+    let nextAt = interval ? start + interval : Infinity;
+    while (true) {
+      const due = Math.min(syncAt, finalAt, nextAt < cutoff ? nextAt : Infinity);
+      if (due === Infinity) return syncResult;
+      await this.#clock.waitUntil(due, { signal });
+      const now = this.#clock.now();
+      if (due === syncAt) {
+        // Do not delay a simultaneous heartbeat while waiting for Windows consent.
+        if (now - syncAt < 5000) syncResult = this.#adjustSystemClock(signal);
+        else this.#log("system_clock", { status: "missed" });
+        syncAt = Infinity;
+      } else if (due === finalAt) {
+        if (now < openAt && now - finalAt < 1000) await this.#keepalive(signal, true);
+        finalAt = Infinity;
+      } else {
+        if (now < cutoff) await this.#keepalive(signal, false);
+        nextAt += interval;
+        if (nextAt <= this.#clock.now()) nextAt = this.#clock.now() + interval;
+      }
     }
   }
 
@@ -499,8 +548,8 @@ export class SelectionEngine {
         this.#log("gateway_connect_failed");
       });
 
-      await this.#preopenKeepalive(openAt, runSignal);
-      await this.#syncClock(runSignal, openAt);
+      const systemReady = await this.#waitBeforeOpen(openAt, runSignal);
+      const recalibrated = await this.#calibrateBeforeOpen(runSignal, openAt);
       let dispatchBase = Math.max(openAt, this.#clock.now());
       const pendingTargets = [];
       for (let index = 0; index < this.#targets.length; index += 1) {
@@ -536,11 +585,20 @@ export class SelectionEngine {
 
       // The clock already includes the offset. Local T - lead is server T + k - lead.
       const probeEnd = Math.min(closeAt, openAt + this.#clock.offsetMs - this.#options.firstCourseLeadMs);
-      if (this.#options.firstCourseIntervalMs > 0 && probeEnd > dispatchBase &&
+      const clockReady = systemReady && (recalibrated || !this.#options.syncWindowsTime);
+      if (clockReady && this.#options.firstCourseIntervalMs > 0 && probeEnd > dispatchBase &&
           pendingTargets.length > 1 && pendingTargets[0].target === this.#targets[0]) {
         const first = pendingTargets.shift();
         const queued = Promise.withResolvers();
-        const probe = { end: probeEnd, next: dispatchBase, onQueued: queued.resolve };
+        const probe = {
+          end: probeEnd,
+          next: dispatchBase,
+          onQueued: () => {
+            // A final frame can follow the acknowledgement before the scheduler resumes.
+            probe.end = probe.next = this.#clock.now();
+            queued.resolve();
+          },
+        };
         await this.#clock.waitUntil(dispatchBase, { signal: runSignal });
         this.#log("first_course_start", {
           targetId: first.target.id, windowMs: Math.max(0, probeEnd - this.#clock.now()),
@@ -880,8 +938,11 @@ export class SelectionEngine {
             clazzId: candidate.clazzId,
             reason: safeMessage(outcome.message) || "transient",
           });
-          await delay(outcome.reason === "not_open"
-            ? this.#options.notOpenRetryMs : this.#retryDelay(true), signal);
+          if (outcome.reason === "not_open") {
+            await this.#waitAfterNotOpen(probe, signal);
+          } else {
+            await delay(this.#retryDelay(true), signal);
+          }
           continue;
         }
         if (outcome.kind === "failure") {
@@ -973,13 +1034,20 @@ export class SelectionEngine {
 
       retryStreak += 1;
       if (action.reason === "not_open") {
-        await delay(this.#options.notOpenRetryMs, signal);
+        await this.#waitAfterNotOpen(probe, signal);
       } else {
         await delay(this.#retryDelay(action.reason === "rate_limited", retryStreak), signal);
       }
     }
 
     return { kind: "session_ended", reason: "batch_closed" };
+  }
+
+  async #waitAfterNotOpen(probe, signal) {
+    const now = this.#clock.now();
+    // During the probe, the dispatch loop already enforces probe.next.
+    if (probe && now < probe.end) return;
+    await this.#clock.waitUntil(now + this.#options.notOpenRetryMs, { signal, spinWindowMs: 0 });
   }
 
   #retryDelay(rateLimited = false, streak = 1) {

@@ -55,6 +55,8 @@ test("CLI imports a validated plan and exposes it to status", async () => {
     assert.equal(importResult.plan.concurrency.maxInFlight, 10);
     assert.equal(importResult.plan.concurrency.initialBurstSize, 1);
     assert.equal(importResult.plan.concurrency.launchIntervalMs, 50);
+    assert.equal(importResult.plan.concurrency.firstCourseLeadMs, 100);
+    assert.equal(importResult.plan.syncWindowsTime, false);
 
     const status = await runCli(
       ["status", "--offline", "--json"],
