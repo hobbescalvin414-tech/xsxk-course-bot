@@ -103,6 +103,8 @@ export const DEFAULT_OPTIONS = Object.freeze({
   initialBurstSize: 10,
   launchIntervalMs: 50,
   submitTimeoutMs: 500,
+  firstCourseIntervalMs: 0,
+  firstCourseLeadMs: 300,
   notOpenRetryMs: 40,
   retryIntervalMs: 150,
   retryMaxIntervalMs: 1000,
@@ -110,7 +112,7 @@ export const DEFAULT_OPTIONS = Object.freeze({
   queueWaitMs: 500,
   statusPollMs: 400,
   selectionCacheMs: 150,
-  refreshBeforeOpenMs: 1200,
+  finalKeepaliveBeforeOpenMs: 40000,
   gatewayOpenWaitMs: 2000,
   authRetryMs: 750,
   exhaustedCycleDelayMs: 1000,
@@ -137,13 +139,15 @@ export function normalizeOptions(options = {}) {
   }
   for (const key of [
     "launchIntervalMs",
+    "firstCourseIntervalMs",
+    "firstCourseLeadMs",
     "notOpenRetryMs",
     "retryIntervalMs",
     "retryMaxIntervalMs",
     "queueWaitMs",
     "statusPollMs",
     "selectionCacheMs",
-    "refreshBeforeOpenMs",
+    "finalKeepaliveBeforeOpenMs",
     "gatewayOpenWaitMs",
     "authRetryMs",
     "exhaustedCycleDelayMs",
@@ -157,7 +161,6 @@ export function normalizeOptions(options = {}) {
     merged[key] = value;
   }
   merged.unknownRetryLimit = Math.max(1, Number(merged.unknownRetryLimit) || 1);
-  if (merged.refreshBeforeOpenMs < 0) merged.refreshBeforeOpenMs = 0;
   return Object.freeze(merged);
 }
 

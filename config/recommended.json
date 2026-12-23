@@ -5,7 +5,10 @@
     "initialBurstSize": 1,
     "launchIntervalMs": 50,
     "submitTimeoutMs": 500,
+    "firstCourseIntervalMs": 300,
+    "firstCourseLeadMs": 300,
     "keepaliveIntervalMs": 60000,
+    "finalKeepaliveBeforeOpenMs": 40000,
     "queueWaitMs": 500,
     "statusPollMs": 400
   },

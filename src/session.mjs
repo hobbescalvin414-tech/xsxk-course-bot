@@ -93,6 +93,7 @@ export async function watchBrowserCredentials({
   vault,
   initialFingerprint = "",
   pollIntervalMs = 1000,
+  pauseVerification = () => false,
   signal,
   onStatus = () => {},
 } = {}) {
@@ -103,7 +104,7 @@ export async function watchBrowserCredentials({
     try {
       const credentials = await readBrowserCredentials({ port });
       const candidateFingerprint = fingerprintOf(credentials);
-      if (candidateFingerprint !== fingerprint) {
+      if (candidateFingerprint !== fingerprint && !pauseVerification()) {
         const verification = await verifyBrowserCredentials(credentials);
         if (verification.valid) {
           await vault.save(credentials);

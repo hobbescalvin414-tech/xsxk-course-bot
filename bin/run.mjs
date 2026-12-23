@@ -224,6 +224,7 @@ export async function runApplication(argv = process.argv.slice(2)) {
     const watcher = watchBrowserCredentials({
       port: arguments_.port,
       vault: acquired.vault,
+      pauseVerification: () => engine.timeOnlyBeforeOpen,
       initialFingerprint: acquired.fingerprint,
       signal: watcherController.signal,
       onStatus(event) {

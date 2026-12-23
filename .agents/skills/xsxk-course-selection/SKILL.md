@@ -35,6 +35,8 @@ CLI 从选课页面取得登录令牌和轮次编号，向学校验证后保存�
 
 ## 保活与恢复
 
+- 已启动 `run` 时，默认每 60 秒查询一次已选列表，按校准后的服务器时间在开选前 40 秒做最后一次保活。此后到开放前只校时，回显连接保留心跳。监看用 `status --offline --json`，避免额外触发登录验证和课表查询。独立 `keepalive` 不按开选时间自动停止。
+
 - 先看 `status`。若 `running=true`，选课进程自行保活。若 `keepalive.active=true`，沿用已有保活进程。只测一次可用 `node bin/xsxk.mjs keepalive --once --json`。
 - 持续保活用 `node bin/xsxk.mjs keepalive --detach --json`，记录 PID 和启动时间。默认立即查询一次已选列表，此后每次请求结束约 60 秒再查一次。观察期间用 `node bin/xsxk.mjs status --offline --json` 检查同一个 PID 的 `keepalive.heartbeats` 是否持续增长、`failures` 是否增加，并核对 `lastOkAt`、`lastCode` 和 `lastError`。只看 `healthy` 可能漏掉最近一次失败。
 - 遇到 `reauthenticating` 或 `authentication_required`，按上面的登录流程恢复。已有进程会监听浏览器更新并在认证失败后重读凭证。等待下一次成功心跳或任务进度恢复，避免重复启动。遇到 `degraded` 先看错误码和网络。

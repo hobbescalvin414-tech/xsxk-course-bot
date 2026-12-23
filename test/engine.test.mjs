@@ -136,7 +136,6 @@ function engineFor({ server, gateway, logs, credentials, targets }) {
       queueWaitMs: 170,
       statusPollMs: 15,
       selectionCacheMs: 0,
-      refreshBeforeOpenMs: 20,
       gatewayOpenWaitMs: 20,
       authRetryMs: 10,
       exhaustedCycleDelayMs: 20,
@@ -352,22 +351,39 @@ test("transient queue failure retries same class while authoritative polling can
   assert.equal(report.targets[0].switches, 0);
 });
 
-test("authenticated keepalive refreshes selection while waiting for the opening", async () => {
+async function preopenTrace(leadMs, failFinal = false) {
+  const openAt = Math.ceil(Date.now() / 1000) * 1000;
+  let now = openAt - leadMs;
+  const clock = {
+    now: () => now,
+    offsetMs: 0,
+    sync() {},
+    async waitUntil(time) { now = Math.max(now, time); },
+  };
   const harness = buildHarness({
     classes: classCatalog,
-    // campusTime truncates up to 999 ms. Leave room for three 120 ms heartbeats.
-    preopenMs: 1650,
     onAdd(fields) {
-      setTimeout(() => {
-        harness.server.selected.add(fields.clazzId);
-        harness.inbox.publish({
-          code: 200,
-          data: { operationType: 1, clazzId: fields.clazzId },
-        });
-      }, 4);
+      harness.server.selected.add(fields.clazzId);
+      harness.gateway.inbox.publish({
+        code: 200, data: { operationType: 1, clazzId: fields.clazzId },
+      });
       return response(null, 200);
     },
   });
+  harness.server.openedAt = openAt;
+  harness.server.closedAt = openAt + 5000;
+  harness.gateway.inbox = new ResultInbox({ now: clock.now });
+  const calls = [];
+  for (const method of ["postForm", "postJson"]) {
+    const original = harness.server[method].bind(harness.server);
+    harness.server[method] = (endpoint, ...args) => {
+      calls.push({ endpoint, remaining: openAt - now });
+      if (failFinal && endpoint === "/elective/select" && openAt - now === 40000) {
+        throw new TransportError("ETIMEDOUT");
+      }
+      return original(endpoint, ...args);
+    };
+  }
   const engine = new SelectionEngine({
     client: harness.server,
     credentials: harness.credentials,
@@ -379,7 +395,7 @@ test("authenticated keepalive refreshes selection while waiting for the opening"
         candidates: [{ clazzId: "b-primary", clazzType: "TJKC" }],
       },
     ],
-    clock: new ServerClock(),
+    clock,
     gateway: harness.gateway,
     logger: (event) => harness.logs.push(event),
     options: {
@@ -387,23 +403,40 @@ test("authenticated keepalive refreshes selection while waiting for the opening"
       launchIntervalMs: 0,
       queueWaitMs: 80,
       statusPollMs: 10,
-      refreshBeforeOpenMs: 20,
       gatewayOpenWaitMs: 10,
       exhaustedCycleDelayMs: 10,
-      keepaliveIntervalMs: 120,
     },
   });
 
   const report = await engine.run();
-  const keepalives = harness.logs.filter(
-    (event) => event.type === "keepalive" && event.ok,
-  );
-
   assert.equal(report.status, "completed");
-  assert.ok(keepalives.length >= 3);
-  assert.ok(
-    harness.server.calls.filter((call) => call.endpoint === "/elective/select").length >= 5,
-  );
+  assert.equal(calls.filter((c) => c.endpoint === "/elective/clazz/list").length, 1);
+  const heartbeats = harness.logs.filter((e) => e.type === "keepalive");
+  const reads = calls.filter((c) => c.endpoint === "/elective/select" && c.remaining > 0);
+  return { heartbeats, reads: reads.map((c) => c.remaining), calls };
+}
+
+test("five-minute wait keeps alive every 60 s, once at T-40, then only checks time", async () => {
+  const { heartbeats, reads, calls } = await preopenTrace(300000);
+  assert.deepEqual(reads, [300000, 240000, 180000, 120000, 60000, 40000]);
+  assert.deepEqual(heartbeats.map((e) => e.final), [false, false, false, false, true]);
+  assert.ok(heartbeats.every((e) => e.ok));
+  const last = calls.filter((c) => c.remaining > 0 && c.remaining < 40000);
+  assert.deepEqual(last.map((c) => c.endpoint), Array(3).fill("/web/now"));
+});
+
+test("a failed final heartbeat is not retried or doubled when regular heartbeat coincides", async () => {
+  const { heartbeats, reads } = await preopenTrace(100000, true);
+  assert.deepEqual(reads, [100000, 40000]);
+  assert.equal(heartbeats.length, 1);
+  assert.equal(heartbeats[0].ok, false);
+  assert.equal(heartbeats[0].final, true);
+});
+
+test("late startup loads once and skips a missed final heartbeat", async () => {
+  const { heartbeats, reads } = await preopenTrace(20000);
+  assert.deepEqual(reads, [20000]);
+  assert.equal(heartbeats.length, 0);
 });
 
 test("priority waves share one global in-flight cap", async () => {
@@ -453,7 +486,6 @@ test("priority waves share one global in-flight cap", async () => {
       launchIntervalMs: 50,
       queueWaitMs: 250,
       statusPollMs: 20,
-      refreshBeforeOpenMs: 1,
       gatewayOpenWaitMs: 10,
       exhaustedCycleDelayMs: 20,
     },
@@ -515,7 +547,6 @@ test("default burst launches ten immediately and keeps three prioritized", async
       batchName: "2026-2027学年春季学期预选课",
       queueWaitMs: 500,
       statusPollMs: 20,
-      refreshBeforeOpenMs: 30,
       gatewayOpenWaitMs: 20,
       exhaustedCycleDelayMs: 20,
     },
@@ -541,6 +572,98 @@ test("default burst launches ten immediately and keeps three prioritized", async
     firstBurstSpread < 100,
     `first burst spread was ${firstBurstSpread} ms`,
   );
+});
+
+async function runFirstCourseScenario({ offset, untilOpen, onAdd }) {
+  const serverNow = () => Date.now() + offset;
+  const inbox = new ResultInbox({ now: serverNow });
+  const openAt = serverNow() + untilOpen;
+  const submitted = [];
+  const harness = buildHarness({
+    classes: classCatalog,
+    onAdd({ clazzId }) {
+      submitted.push({ id: clazzId, elapsed: serverNow() - openAt });
+      const confirm = (id) => {
+        harness.server.selected.add(id);
+        inbox.publish({ code: 200, data: { operationType: 1, clazzId: id } });
+      };
+      return onAdd(clazzId, submitted.length, confirm);
+    },
+  });
+  harness.gateway.inbox = inbox;
+  const original = harness.server.postForm.bind(harness.server);
+  harness.server.postForm = async (endpoint, ...args) => {
+    const result = await original(endpoint, ...args);
+    if (endpoint === "/web/now") result.data.currentTime += offset;
+    if (endpoint === "/elective/seu/user") {
+      const batch = result.data.student.electiveBatchList[0];
+      batch.beginTime = openAt;
+      batch.endTime = openAt + 5000;
+    }
+    return result;
+  };
+  const engine = new SelectionEngine({
+    client: harness.server,
+    gateway: harness.gateway,
+    credentials: harness.credentials,
+    logger: (event) => harness.logs.push(event),
+    targets: ["a-primary", "b-primary"].map((clazzId, index) => ({
+      id: clazzId, priority: index + 1, candidates: [{ clazzId, clazzType: "TJKC" }],
+    })),
+    options: {
+      batchName: "batch-main", initialBurstSize: 1, launchIntervalMs: 50,
+      firstCourseIntervalMs: 300, firstCourseLeadMs: 300,
+    },
+  });
+  const report = await engine.run();
+  assert.equal(report.status, "completed");
+  assert.ok(submitted.every(({ elapsed }) => elapsed >= 0));
+  return { submitted, logs: harness.logs };
+}
+
+test("positive offset starts only the first course until enrollment is confirmed", async () => {
+  const { submitted, logs } = await runFirstCourseScenario({
+    offset: 1560, untilOpen: 1100,
+    onAdd(id, attempt, confirm) {
+      if (attempt === 1) return response(null, 500, "不在选课时间内");
+      setTimeout(() => confirm(id), 20);
+      return response(null, 200, "已进入选课队列");
+    },
+  });
+  assert.equal(logs.find((e) => e.type === "clock_calibrated").samples, 3);
+  assert.deepEqual(submitted.map((s) => s.id), ["a-primary", "a-primary", "b-primary"]);
+  assert.ok(submitted[1].elapsed - submitted[0].elapsed >= 300);
+  assert.ok(submitted[2].elapsed >= submitted[1].elapsed + 15);
+  assert.ok(submitted[2].elapsed < 1260);
+  assert.equal(logs.find((e) => e.type === "first_course_release").selected, true);
+});
+
+test("queue acknowledgement alone waits until local T minus lead without duplicating the first course", async () => {
+  const { submitted, logs } = await runFirstCourseScenario({
+    offset: 500, untilOpen: 50,
+    onAdd(id, _attempt, confirm) {
+      if (id === "b-primary") {
+        confirm("a-primary");
+        confirm(id);
+      }
+      return response(null, 200, "已进入选课队列");
+    },
+  });
+  assert.deepEqual(submitted.map((s) => s.id), ["a-primary", "b-primary"]);
+  assert.ok(submitted[1].elapsed >= 200);
+  assert.equal(logs.find((e) => e.type === "first_course_release").selected, false);
+});
+
+test("an offset below the lead skips the first-course window", async () => {
+  const { submitted, logs } = await runFirstCourseScenario({
+    offset: 100, untilOpen: 50,
+    onAdd(id, _attempt, confirm) {
+      confirm(id);
+      return response(null, 200);
+    },
+  });
+  assert.equal(logs.some((e) => e.type === "first_course_start"), false);
+  assert.equal(submitted.length, 2);
 });
 
 test("a timeout requeues at the original priority before the next slot is assigned", async () => {

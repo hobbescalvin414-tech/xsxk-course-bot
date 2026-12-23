@@ -373,8 +373,11 @@ function summarizePlan(plan) {
       launchIntervalMs: plan.options.launchIntervalMs,
       submitTimeoutMs: plan.options.submitTimeoutMs,
       queueWaitMs: plan.options.queueWaitMs,
+      firstCourseIntervalMs: plan.options.firstCourseIntervalMs,
+      firstCourseLeadMs: plan.options.firstCourseLeadMs,
     },
     keepaliveIntervalMs: plan.options.keepaliveIntervalMs,
+    finalKeepaliveBeforeOpenMs: plan.options.finalKeepaliveBeforeOpenMs,
     targets: plan.targets.map((target) => ({
       id: target.id,
       name: target.name,
@@ -604,6 +607,12 @@ function eventLogger(targetNames, emit, showHuman) {
     if (event.type === "prepared") {
       humanLog(`轮次：${event.batchName}；开课：${formatCampusTime(event.opensAt)}`);
       humanLog(`目标 ${event.targetCount} 门，时钟偏差 ${event.clockOffsetMs} ms`);
+    } else if (event.type === "clock_calibrated") {
+      humanLog(`开选前校时：${event.samples} 次有效采样，服务器相对本机 ${event.offsetMs} ms`);
+    } else if (event.type === "first_course_start") {
+      humanLog(`首门试选：${targetNames.get(event.targetId) ?? event.targetId}，最多等待 ${event.windowMs} ms`);
+    } else if (event.type === "first_course_release") {
+      humanLog(event.selected ? "首门已选中，开始其余课程" : "首门试选窗口结束，开始其余课程");
     } else if (event.type === "websocket_ready") {
       humanLog(event.opened ? "结果 WebSocket 已连接" : "WebSocket 暂未连接，将靠状态轮询兜底");
     } else if (event.type === "submit_result") {
@@ -625,6 +634,8 @@ function eventLogger(targetNames, emit, showHuman) {
         lastAuthNoticeAt = current;
         humanLog("登录状态失效，请在已打开的浏览器重新登录，脚本会自动继续");
       }
+    } else if (event.type === "keepalive" && event.final) {
+      humanLog(event.ok ? "最后一次保活成功，开选前只校时" : "最后一次保活失败，开选前不再刷新，请检查登录");
     } else if (event.type === "keepalive" && !event.ok) {
       humanLog("会话保活未通过，将重新读取凭证");
     } else if (event.type === "finished") {
@@ -1056,6 +1067,7 @@ async function runCommand(options) {
       port: options.port,
       vault: acquired.vault,
       initialFingerprint: acquired.fingerprint,
+      pauseVerification: () => engine.timeOnlyBeforeOpen,
       signal: watcherController.signal,
       onStatus(event) {
         if (event.type === "credential_updated") {

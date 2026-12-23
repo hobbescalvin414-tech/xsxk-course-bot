@@ -172,20 +172,51 @@ export class SelectionEngine {
     throw new Error("Unable to read student profile");
   }
 
-  async #syncClock(signal) {
-    let response = await this.#client.postForm("/web/now", {}, { signal });
+  async #clockSample(signal, timeoutMs) {
+    const request = () => this.#client.postForm("/web/now", {}, { signal, timeoutMs });
+    let response = await request();
     if (responseRequiresLogin(response)) {
       await this.#credentials.get({ forceRefresh: true });
-      response = await this.#client.postForm("/web/now", {}, { signal });
+      response = await request();
     }
     if (!responseSucceeded(response) || response.data?.currentTime == null) {
       throw new Error("Could not synchronize with the course-selection server clock");
     }
-    this.#clock.sync(
-      response.data.currentTime,
-      response.timing.startedAt,
-      response.timing.finishedAt,
-    );
+    const { startedAt, finishedAt } = response.timing;
+    const time = parseServerTime(response.data.currentTime).getTime();
+    if (!Number.isFinite(time)) throw new Error("Invalid server time");
+    return { time, startedAt, finishedAt, rtt: finishedAt - startedAt };
+  }
+
+  async #syncClock(signal, openAt) {
+    const samples = [];
+    const preopen = openAt !== undefined;
+    if (preopen && this.#clock.now() < openAt - 1800) {
+      await this.#clock.waitUntil(openAt - 1800, { signal });
+    }
+    for (let i = 0; i < (preopen ? 3 : 1); i++) {
+      if (i > 0) {
+        if (openAt - this.#clock.now() < 500) break;
+        await delay(300, signal);
+      }
+      const budget = preopen ? Math.floor(openAt - this.#clock.now() - 100) : undefined;
+      if (preopen && budget < 50) break;
+      try {
+        samples.push(await this.#clockSample(signal, preopen ? Math.min(400, budget) : undefined));
+      } catch (error) {
+        if (!preopen || isAbort(error, signal)) throw error;
+      }
+    }
+    // Keep the clock from prepare() if there is no time for another sample.
+    if (!samples.length) {
+      this.#log("clock_calibrated", { samples: 0, offsetMs: this.#clock.offsetMs });
+      return;
+    }
+    const best = samples.sort((a, b) => a.rtt - b.rtt)[0];
+    this.#clock.sync(best.time, best.startedAt, best.finishedAt);
+    if (preopen) this.#log("clock_calibrated", {
+      samples: samples.length, offsetMs: this.#clock.offsetMs, roundTripMs: best.rtt,
+    });
   }
 
   async prepare() {
@@ -335,13 +366,13 @@ export class SelectionEngine {
     }
   }
 
-  async #refreshSelection({ force = false, signal } = {}) {
+  async #refreshSelection({ force = false, signal, attempts = 3 } = {}) {
     const age = this.#clock.now() - this.#selectionFetchedAt;
     if (!force && age < this.#options.selectionCacheMs) return this.#selection;
     if (this.#selectionPromise) return this.#selectionPromise;
 
     const promise = (async () => {
-      for (let attempt = 0; attempt < 3; attempt += 1) {
+      for (let attempt = 0; attempt < attempts; attempt += 1) {
         try {
           const ids = await fetchSelectedIds(this.#client, { signal });
           this.#selection = ids;
@@ -352,7 +383,7 @@ export class SelectionEngine {
           if (error?.kind === "auth_failed") {
             await this.#credentials.get({ forceRefresh: true });
           }
-          if (attempt === 2) throw error;
+          if (attempt + 1 === attempts) throw error;
           await delay(this.#options.retryIntervalMs, signal);
         }
       }
@@ -377,28 +408,42 @@ export class SelectionEngine {
     }
   }
 
-  async #waitWithKeepalive(targetTime, signal) {
-    const interval = this.#options.keepaliveIntervalMs;
-    if (interval === 0) {
-      await this.#clock.waitUntil(targetTime, { signal });
-      return;
+  get timeOnlyBeforeOpen() {
+    if (!this.#batch) return false;
+    const remaining = parseServerTime(this.#batch.beginTime).getTime() - this.#clock.now();
+    return remaining > 0 && remaining <= this.#options.finalKeepaliveBeforeOpenMs;
+  }
+
+  async #keepalive(signal, final) {
+    try {
+      await this.#refreshSelection({ force: true, signal, attempts: 1 });
+      this.#log("keepalive", { ok: true, final });
+    } catch (error) {
+      if (isAbort(error, signal)) throw error;
+      this.#log("keepalive", {
+        ok: false, final, reason: error?.kind ?? error?.code ?? "unknown",
+      });
     }
+  }
 
-    while (this.#clock.now() < targetTime) {
-      const wakeAt = Math.min(targetTime, this.#clock.now() + interval);
-      await this.#clock.waitUntil(wakeAt, { signal });
-      if (this.#clock.now() >= targetTime) return;
-
-      try {
-        await this.#refreshSelection({ force: true, signal });
-        this.#log("keepalive", { ok: true });
-      } catch (error) {
-        if (isAbort(error, signal)) throw error;
-        this.#log("keepalive", {
-          ok: false,
-          reason: error?.kind ?? error?.code ?? "unknown",
-        });
-      }
+  async #preopenKeepalive(openAt, signal) {
+    const { keepaliveIntervalMs: interval, finalKeepaliveBeforeOpenMs: lead } = this.#options;
+    if (!interval) return;
+    const finalAt = openAt - lead;
+    let nextAt = this.#clock.now() + interval;
+    while (nextAt < finalAt) {
+      await this.#clock.waitUntil(nextAt, { signal });
+      if (this.#clock.now() >= finalAt) break;
+      await this.#keepalive(signal, false);
+      nextAt += interval;
+      if (nextAt <= this.#clock.now()) nextAt = this.#clock.now() + interval;
+    }
+    // A late start has already loaded the plan in prepare(). Do not catch up
+    // on a missed heartbeat during the time-only window.
+    if (!lead || this.#clock.now() > finalAt) return;
+    await this.#clock.waitUntil(finalAt, { signal });
+    if (this.#clock.now() < openAt && this.#clock.now() - finalAt < 1000) {
+      await this.#keepalive(signal, true);
     }
   }
 
@@ -454,24 +499,9 @@ export class SelectionEngine {
         this.#log("gateway_connect_failed");
       });
 
-      const refreshAt = openAt - this.#options.refreshBeforeOpenMs;
-      try {
-        if (this.#clock.now() < refreshAt) {
-          await this.#waitWithKeepalive(refreshAt, runSignal);
-        }
-        if (this.#clock.now() <= closeAt) {
-          await this.#syncClock(runSignal);
-          await this.#refreshSelection({ force: true, signal: runSignal });
-          await this.#refreshCatalog({ signal: runSignal, minIntervalMs: 0 });
-        }
-      } catch (error) {
-        if (isAbort(error, runSignal)) throw error;
-        this.#log("preopen_refresh_failed", {
-          reason: error?.kind ?? error?.code ?? "unknown",
-        });
-      }
-
-      const dispatchBase = Math.max(openAt, this.#clock.now());
+      await this.#preopenKeepalive(openAt, runSignal);
+      await this.#syncClock(runSignal, openAt);
+      let dispatchBase = Math.max(openAt, this.#clock.now());
       const pendingTargets = [];
       for (let index = 0; index < this.#targets.length; index += 1) {
         const target = this.#targets[index];
@@ -504,6 +534,34 @@ export class SelectionEngine {
         pendingTargets.push({ target, runtime });
       }
 
+      // The clock already includes the offset. Local T - lead is server T + k - lead.
+      const probeEnd = Math.min(closeAt, openAt + this.#clock.offsetMs - this.#options.firstCourseLeadMs);
+      if (this.#options.firstCourseIntervalMs > 0 && probeEnd > dispatchBase &&
+          pendingTargets.length > 1 && pendingTargets[0].target === this.#targets[0]) {
+        const first = pendingTargets.shift();
+        const probe = { end: probeEnd, next: dispatchBase };
+        await this.#clock.waitUntil(dispatchBase, { signal: runSignal });
+        this.#log("first_course_start", {
+          targetId: first.target.id, windowMs: Math.max(0, probeEnd - this.#clock.now()),
+        });
+        const runner = this.#runTarget({
+          ...first, dispatchAt: dispatchBase, closeAt, signal: runSignal, probe,
+        });
+        pendingRunners.push(runner);
+        const timer = new AbortController();
+        try {
+          const deadline = this.#clock.waitUntil(probeEnd, {
+            signal: AbortSignal.any([runSignal, timer.signal]), spinWindowMs: 0,
+          });
+          await Promise.race([runner, deadline]);
+          if (first.runtime.status !== "selected") await deadline;
+        } finally {
+          timer.abort();
+        }
+        dispatchBase = this.#clock.now();
+        this.#log("first_course_release", { selected: first.runtime.status === "selected" });
+      }
+
       for (let index = 0; index < pendingTargets.length; index += 1) {
         const { target, runtime } = pendingTargets[index];
         const wave =
@@ -520,7 +578,6 @@ export class SelectionEngine {
             target,
             runtime,
             dispatchAt,
-            openAt,
             closeAt,
             signal: runSignal,
           }),
@@ -581,7 +638,7 @@ export class SelectionEngine {
     return report;
   }
 
-  async #runTarget({ target, runtime, dispatchAt, closeAt, signal }) {
+  async #runTarget({ target, runtime, dispatchAt, closeAt, signal, probe }) {
     try {
       await this.#clock.waitUntil(dispatchAt, { signal });
       let cycle = 0;
@@ -602,6 +659,7 @@ export class SelectionEngine {
             runtime,
             closeAt,
             signal,
+            probe,
           });
           if (outcome.kind === "selected") {
             runtime.status = "selected";
@@ -650,7 +708,7 @@ export class SelectionEngine {
     }
   }
 
-  async #runCandidate({ target, candidate, runtime, closeAt, signal }) {
+  async #runCandidate({ target, candidate, runtime, closeAt, signal, probe }) {
     let confirmed = false;
     let retryStreak = 0;
     let unknownFailures = 0;
@@ -678,7 +736,8 @@ export class SelectionEngine {
       }
 
       Object.assign(runtime, metadataFromCatalog(metadata, candidate));
-      if (pendingSince === undefined &&
+      if (runtime.attempts > 0 && pendingSince === undefined &&
+          !(probe && this.#clock.now() < probe.end) &&
           await this.#isSelected(candidate.clazzId, { force: false, signal })) {
         return { kind: "selected", confirmation: "selection" };
       }
@@ -695,6 +754,9 @@ export class SelectionEngine {
       pendingSince = undefined;
       let action;
       try {
+        if (probe && this.#clock.now() < probe.next) {
+          await this.#clock.waitUntil(probe.next, { signal });
+        }
         let turn = this.#requestGate.acquire(target.priority, signal);
         for (;;) {
           const releaseRequest = await turn;
@@ -713,6 +775,9 @@ export class SelectionEngine {
               break;
             }
             submittedAt ??= this.#clock.now();
+            if (probe && this.#clock.now() < probe.end) {
+              probe.next = this.#clock.now() + this.#options.firstCourseIntervalMs;
+            }
             runtime.attempts += 1;
             const response = await this.#client.postForm(
               "/elective/clazz/add",
