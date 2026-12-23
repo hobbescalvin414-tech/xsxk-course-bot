@@ -1,0 +1,101 @@
+{
+  "options": {
+    "batchName": "2026-2027学年春季学期预选课",
+    "campus": "2",
+    "maxInFlight": 10,
+    "initialBurstSize": 1,
+    "launchIntervalMs": 100,
+    "submitTimeoutMs": 500,
+    "firstCourseIntervalMs": 300,
+    "firstCourseLeadMs": 300,
+    "notOpenRetryMs": 500,
+    "clockCalibrationBeforeOpenMs": 5000,
+    "keepaliveIntervalMs": 60000,
+    "queueWaitMs": 500,
+    "statusPollMs": 400
+  },
+  "targets": [
+    {
+      "id": "mooc-chuangyerensheng",
+      "name": "MOOC《创业人生》",
+      "priority": 1,
+      "candidates": [
+        {
+          "clazzId": "202620273B00CX02102",
+          "clazzType": "XGKC",
+          "name": "02班"
+        }
+      ]
+    },
+    {
+      "id": "mooc-cydaolun",
+      "name": "MOOC《大学生创业导论》",
+      "priority": 2,
+      "candidates": [
+        {
+          "clazzId": "202620273B00CX02002",
+          "clazzType": "XGKC",
+          "name": "02班"
+        }
+      ]
+    },
+    {
+      "id": "mooc-chuangxinjichu",
+      "name": "MOOC《创新创业基础》",
+      "priority": 3,
+      "candidates": [
+        {
+          "clazzId": "202620273B00CX04302",
+          "clazzType": "XGKC",
+          "name": "02班"
+        }
+      ]
+    },
+    {
+      "id": "mayuan",
+      "name": "马克思主义基本原理",
+      "priority": 4,
+      "candidates": [
+        {
+          "clazzId": "202620273B15M001118",
+          "clazzType": "TJKC",
+          "name": "18班 杨丽京"
+        }
+      ]
+    },
+    {
+      "id": "tiyu4",
+      "name": "体育IV",
+      "priority": 5,
+      "candidates": [
+        {
+          "clazzId": "202620273B18M004024",
+          "clazzType": "TYKC",
+          "name": "24 男生足球课 刘皎"
+        }
+      ]
+    },
+    {
+      "id": "xinli",
+      "name": "心理健康与生命成长",
+      "priority": 6,
+      "candidates": [
+        {
+          "clazzId": "202620273B00XL00804",
+          "clazzType": "XGKC",
+          "name": "04 张静"
+        },
+        {
+          "clazzId": "202620273B00XL00805",
+          "clazzType": "XGKC",
+          "name": "05 张静"
+        },
+        {
+          "clazzId": "202620273B00XL00825",
+          "clazzType": "XGKC",
+          "name": "25 韩林原"
+        }
+      ]
+    }
+  ]
+}

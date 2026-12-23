@@ -191,8 +191,9 @@ export class SelectionEngine {
   async #syncClock(signal, openAt) {
     const samples = [];
     const preopen = openAt !== undefined;
-    if (preopen && this.#clock.now() < openAt - 1800) {
-      await this.#clock.waitUntil(openAt - 1800, { signal });
+    const calibrationAt = openAt - this.#options.clockCalibrationBeforeOpenMs;
+    if (preopen && this.#clock.now() < calibrationAt) {
+      await this.#clock.waitUntil(calibrationAt, { signal });
     }
     for (let i = 0; i < (preopen ? 3 : 1); i++) {
       if (i > 0) {
