@@ -1,0 +1,42 @@
+{
+  "options": {
+    "batchName": "示例轮次（请替换）",
+    "maxInFlight": 10,
+    "initialBurstSize": 10,
+    "launchIntervalMs": 50,
+    "keepaliveIntervalMs": 60000,
+    "queueWaitMs": 2500,
+    "statusPollMs": 400
+  },
+  "targets": [
+    {
+      "id": "example-1",
+      "name": "示例课程一",
+      "priority": 1,
+      "candidates": [
+        {
+          "clazzId": "EXAMPLE-1A",
+          "clazzType": "TJKC",
+          "name": "01班"
+        },
+        {
+          "clazzId": "EXAMPLE-1B",
+          "clazzType": "TJKC",
+          "name": "02班"
+        }
+      ]
+    },
+    {
+      "id": "example-2",
+      "name": "示例课程二",
+      "priority": 2,
+      "candidates": [
+        {
+          "clazzId": "EXAMPLE-2A",
+          "clazzType": "XGKC",
+          "name": "01班"
+        }
+      ]
+    }
+  ]
+}

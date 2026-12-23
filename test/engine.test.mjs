@@ -1,0 +1,618 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  ResultInbox,
+  SelectionEngine,
+  ServerClock,
+  StaticCredentialSource,
+  TransportError,
+} from "../src/index.mjs";
+
+function campusTime(milliseconds) {
+  return new Date(milliseconds + 8 * 60 * 60 * 1000)
+    .toISOString()
+    .slice(0, 19)
+    .replace("T", " ");
+}
+
+function response(data = null, code = 200, msg = "操作成功") {
+  return {
+    httpStatus: 200,
+    ok: true,
+    code,
+    msg,
+    data,
+    jsonParsed: true,
+    timing: { startedAt: Date.now(), finishedAt: Date.now() },
+  };
+}
+
+class FakeCourseServer {
+  constructor({ classes, onAdd, preopenMs = 55 }) {
+    this.classes = classes;
+    this.onAdd = onAdd;
+    this.selected = new Set();
+    this.calls = [];
+    this.openedAt = Date.now() + preopenMs;
+    this.closedAt = this.openedAt + 5000;
+    this.batchId = null;
+  }
+
+  setBatchId(batchId) {
+    this.batchId = batchId;
+  }
+
+  async postForm(endpoint, fields) {
+    this.calls.push({ endpoint, fields: { ...fields } });
+    if (endpoint === "/web/now") {
+      const current = Date.now();
+      return {
+        ...response({ currentTime: current }),
+        timing: { startedAt: current - 1, finishedAt: current + 1 },
+      };
+    }
+    if (endpoint === "/elective/seu/user") {
+      return response({
+        student: {
+          XH: "test-student",
+          electiveBatchList: [
+            {
+              code: "batch-main",
+              name: "2026-2027学年春季学期预选课",
+              typeCode: "02",
+              beginTime: campusTime(this.openedAt),
+              endTime: campusTime(this.closedAt),
+            },
+          ],
+        },
+      });
+    }
+    if (endpoint === "/elective/select") {
+      return response([...this.selected].map((JXBID) => ({ JXBID })));
+    }
+    if (endpoint === "/elective/clazz/add") {
+      return this.onAdd(fields);
+    }
+    throw new Error(`Unexpected endpoint: ${endpoint}`);
+  }
+
+  async postJson(endpoint, payload) {
+    this.calls.push({ endpoint, fields: { ...payload } });
+    if (endpoint !== "/elective/clazz/list") {
+      throw new Error(`Unexpected endpoint: ${endpoint}`);
+    }
+    const rows = this.classes
+      .filter((item) => item.clazzType === payload.teachingClassType)
+      .map((item) => ({
+        JXBID: item.clazzId,
+        KCH: item.courseCode,
+        KCM: item.courseName,
+        SKJS: item.teacher,
+        secretVal: item.secretVal,
+        KRL: 50,
+        YXRS: 0,
+        SFYX: "0",
+        SFYM: "0",
+        SFCT: "0",
+        hasTest: "0",
+      }));
+    return response({ total: rows.length, rows });
+  }
+}
+
+function buildHarness({ classes, onAdd, preopenMs }) {
+  const server = new FakeCourseServer({ classes, onAdd, preopenMs });
+  const inbox = new ResultInbox({ now: Date.now });
+  const gateway = {
+    inbox,
+    start: async () => {},
+    stop: () => {},
+  };
+  const logs = [];
+  const credentials = new StaticCredentialSource({
+    token: "secret-test-token",
+    batchId: "bootstrap-batch",
+  });
+  return { server, inbox, gateway, logs, credentials };
+}
+
+function engineFor({ server, gateway, logs, credentials, targets }) {
+  return new SelectionEngine({
+    client: server,
+    credentials,
+    targets,
+    clock: new ServerClock(),
+    gateway,
+    logger: (event) => logs.push(event),
+    options: {
+      batchName: "2026-2027学年春季学期预选课",
+      initialBurstSize: 1,
+      maxInFlight: 8,
+      launchIntervalMs: 30,
+      notOpenRetryMs: 8,
+      retryIntervalMs: 10,
+      retryMaxIntervalMs: 40,
+      queueWaitMs: 170,
+      statusPollMs: 15,
+      selectionCacheMs: 0,
+      refreshBeforeOpenMs: 20,
+      gatewayOpenWaitMs: 20,
+      authRetryMs: 10,
+      exhaustedCycleDelayMs: 20,
+      catalogRefreshMinMs: 30,
+      keepaliveIntervalMs: 60000,
+    },
+  });
+}
+
+const classCatalog = [
+  {
+    clazzId: "a-primary",
+    clazzType: "TJKC",
+    courseCode: "A",
+    courseName: "课程甲",
+    teacher: "甲老师",
+    secretVal: "secret-a-primary",
+  },
+  {
+    clazzId: "a-backup",
+    clazzType: "TJKC",
+    courseCode: "A",
+    courseName: "课程甲",
+    teacher: "乙老师",
+    secretVal: "secret-a-backup",
+  },
+  {
+    clazzId: "b-primary",
+    clazzType: "TJKC",
+    courseCode: "B",
+    courseName: "课程乙",
+    teacher: "丙老师",
+    secretVal: "secret-b-primary",
+  },
+];
+
+test("priority launch switches backup immediately after confirmed failure", async () => {
+  const harness = buildHarness({
+    classes: classCatalog,
+    onAdd(fields) {
+      if (fields.clazzId === "a-primary") {
+        return response(null, 500, "教学班人数已满");
+      }
+      setTimeout(() => {
+        harness.server.selected.add(fields.clazzId);
+        harness.inbox.publish({
+          code: 200,
+          msg: "操作成功",
+          data: { operationType: 1, clazzId: fields.clazzId },
+        });
+      }, 5);
+      return response(null, 200);
+    },
+  });
+  const engine = engineFor({
+    ...harness,
+    targets: [
+      {
+        id: "course-a",
+        name: "课程甲",
+        priority: 1,
+        candidates: [
+          { clazzId: "a-primary", clazzType: "TJKC" },
+          { clazzId: "a-backup", clazzType: "TJKC" },
+        ],
+      },
+      {
+        id: "course-b",
+        name: "课程乙",
+        priority: 2,
+        candidates: [{ clazzId: "b-primary", clazzType: "TJKC" }],
+      },
+    ],
+  });
+
+  const report = await engine.run();
+  const addOrder = harness.server.calls
+    .filter((item) => item.endpoint === "/elective/clazz/add")
+    .map((item) => item.fields.clazzId);
+
+  assert.equal(report.status, "completed");
+  assert.deepEqual(addOrder, ["a-primary", "a-backup", "b-primary"]);
+  assert.equal(report.targets[0].status, "selected");
+  assert.equal(report.targets[0].switches, 1);
+  assert.equal(report.targets[0].confirmation, "websocket");
+  assert.equal(report.targets[1].status, "selected");
+  assert.equal(report.targets.every((item) => item.selectionConfirmed), true);
+
+  const serializedLogs = JSON.stringify(harness.logs);
+  assert.equal(serializedLogs.includes("secret-"), false);
+  assert.equal(serializedLogs.includes("secret-test-token"), false);
+});
+
+test("301 performs one explicit confirmation and keeps isConfirm on resubmit", async () => {
+  const harness = buildHarness({
+    classes: classCatalog,
+    onAdd(fields) {
+      if (fields.isConfirm !== "1") return response(null, 301, "请确认");
+      setTimeout(() => {
+        harness.server.selected.add(fields.clazzId);
+        harness.inbox.publish({
+          code: 200,
+          data: { operationType: 1, clazzId: fields.clazzId },
+        });
+      }, 5);
+      return response(null, 200);
+    },
+  });
+  const engine = engineFor({
+    ...harness,
+    targets: [
+      {
+        id: "course-b",
+        name: "课程乙",
+        priority: 1,
+        candidates: [{ clazzId: "b-primary", clazzType: "TJKC" }],
+      },
+    ],
+  });
+
+  const report = await engine.run();
+  const forms = harness.server.calls
+    .filter((item) => item.endpoint === "/elective/clazz/add")
+    .map((item) => item.fields);
+
+  assert.equal(report.status, "completed");
+  assert.equal(forms.length, 2);
+  assert.equal(forms[0].isConfirm, undefined);
+  assert.equal(forms[1].isConfirm, "1");
+  assert.equal(forms[1].secretVal, "secret-b-primary");
+});
+
+test("not-open responses retry the same primary until accepted", async () => {
+  let attempts = 0;
+  const harness = buildHarness({
+    classes: classCatalog,
+    onAdd(fields) {
+      attempts += 1;
+      if (attempts < 3) return response(null, 500, "本轮次选课暂未开始");
+      setTimeout(() => {
+        harness.server.selected.add(fields.clazzId);
+        harness.inbox.publish({
+          code: 200,
+          data: { operationType: 1, clazzId: fields.clazzId },
+        });
+      }, 4);
+      return response(null, 200);
+    },
+  });
+  const engine = engineFor({
+    ...harness,
+    targets: [
+      {
+        id: "course-b",
+        name: "课程乙",
+        priority: 1,
+        candidates: [{ clazzId: "b-primary", clazzType: "TJKC" }],
+      },
+    ],
+  });
+
+  const report = await engine.run();
+  assert.equal(report.status, "completed");
+  assert.equal(report.targets[0].attempts, 3);
+  assert.equal(report.targets[0].switches, 0);
+});
+
+test("transient queue failure retries same class while authoritative polling can confirm", async () => {
+  let accepted = 0;
+  const harness = buildHarness({
+    classes: classCatalog,
+    onAdd(fields) {
+      accepted += 1;
+      if (accepted === 1) {
+        setTimeout(() => {
+          harness.inbox.publish({
+            code: 500,
+            msg: "系统繁忙，请稍后重试",
+            data: { operationType: 1, clazzId: fields.clazzId },
+          });
+        }, 4);
+      } else {
+        setTimeout(() => {
+          harness.server.selected.add(fields.clazzId);
+        }, 12);
+      }
+      return response(null, 200);
+    },
+  });
+  const engine = engineFor({
+    ...harness,
+    targets: [
+      {
+        id: "course-a",
+        name: "课程甲",
+        priority: 1,
+        candidates: [
+          { clazzId: "a-primary", clazzType: "TJKC" },
+          { clazzId: "a-backup", clazzType: "TJKC" },
+        ],
+      },
+    ],
+  });
+
+  const report = await engine.run();
+  const addIds = harness.server.calls
+    .filter((item) => item.endpoint === "/elective/clazz/add")
+    .map((item) => item.fields.clazzId);
+
+  assert.equal(report.status, "completed");
+  assert.deepEqual(addIds, ["a-primary", "a-primary"]);
+  assert.equal(report.targets[0].confirmation, "selection");
+  assert.equal(report.targets[0].switches, 0);
+});
+
+test("authenticated keepalive refreshes selection while waiting for the opening", async () => {
+  const harness = buildHarness({
+    classes: classCatalog,
+    preopenMs: 1250,
+    onAdd(fields) {
+      setTimeout(() => {
+        harness.server.selected.add(fields.clazzId);
+        harness.inbox.publish({
+          code: 200,
+          data: { operationType: 1, clazzId: fields.clazzId },
+        });
+      }, 4);
+      return response(null, 200);
+    },
+  });
+  const engine = new SelectionEngine({
+    client: harness.server,
+    credentials: harness.credentials,
+    targets: [
+      {
+        id: "course-b",
+        name: "课程乙",
+        priority: 1,
+        candidates: [{ clazzId: "b-primary", clazzType: "TJKC" }],
+      },
+    ],
+    clock: new ServerClock(),
+    gateway: harness.gateway,
+    logger: (event) => harness.logs.push(event),
+    options: {
+      batchName: "2026-2027学年春季学期预选课",
+      launchIntervalMs: 0,
+      queueWaitMs: 80,
+      statusPollMs: 10,
+      refreshBeforeOpenMs: 20,
+      gatewayOpenWaitMs: 10,
+      exhaustedCycleDelayMs: 10,
+      keepaliveIntervalMs: 120,
+    },
+  });
+
+  const report = await engine.run();
+  const keepalives = harness.logs.filter(
+    (event) => event.type === "keepalive" && event.ok,
+  );
+
+  assert.equal(report.status, "completed");
+  assert.ok(keepalives.length >= 3);
+  assert.ok(
+    harness.server.calls.filter((call) => call.endpoint === "/elective/select").length >= 5,
+  );
+});
+
+test("priority waves share one global in-flight cap", async () => {
+  const classes = Array.from({ length: 6 }, (_, index) => ({
+    clazzId: `class-${index + 1}`,
+    clazzType: "TJKC",
+    courseCode: `C${index + 1}`,
+    courseName: `课程${index + 1}`,
+    teacher: `教师${index + 1}`,
+    secretVal: `secret-${index + 1}`,
+  }));
+  let active = 0;
+  let maxActive = 0;
+  const submitted = [];
+  const harness = buildHarness({
+    classes,
+    async onAdd(fields) {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      submitted.push({ clazzId: fields.clazzId, at: Date.now() });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      active -= 1;
+      harness.server.selected.add(fields.clazzId);
+      harness.inbox.publish({
+        code: 200,
+        data: { operationType: 1, clazzId: fields.clazzId },
+      });
+      return response(null, 200);
+    },
+  });
+  const engine = new SelectionEngine({
+    client: harness.server,
+    credentials: harness.credentials,
+    targets: classes.map((item, index) => ({
+      id: `target-${index + 1}`,
+      name: item.courseName,
+      priority: index + 1,
+      candidates: [{ clazzId: item.clazzId, clazzType: item.clazzType }],
+    })),
+    clock: new ServerClock(),
+    gateway: harness.gateway,
+    logger: (event) => harness.logs.push(event),
+    options: {
+      batchName: "2026-2027学年春季学期预选课",
+      maxInFlight: 3,
+      initialBurstSize: 2,
+      launchIntervalMs: 50,
+      queueWaitMs: 250,
+      statusPollMs: 20,
+      refreshBeforeOpenMs: 1,
+      gatewayOpenWaitMs: 10,
+      exhaustedCycleDelayMs: 20,
+    },
+  });
+
+  const report = await engine.run();
+
+  assert.equal(report.status, "completed");
+  assert.equal(submitted.length, 6);
+  assert.equal(maxActive, 3);
+  assert.deepEqual(
+    new Set(submitted.slice(0, 2).map((item) => item.clazzId)),
+    new Set(["class-1", "class-2"]),
+  );
+});
+
+test("default burst launches ten immediately and keeps three prioritized", async () => {
+  const classes = Array.from({ length: 13 }, (_, index) => ({
+    clazzId: `stress-${index + 1}`,
+    clazzType: "TJKC",
+    courseCode: `S${index + 1}`,
+    courseName: `并发课程${index + 1}`,
+    teacher: `教师${index + 1}`,
+    secretVal: `stress-secret-${index + 1}`,
+  }));
+  let active = 0;
+  let maxActive = 0;
+  const submitted = [];
+  const harness = buildHarness({
+    classes,
+    preopenMs: 120,
+    async onAdd(fields) {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      submitted.push({ clazzId: fields.clazzId, at: Date.now() });
+      await new Promise((resolve) => setTimeout(resolve, 180));
+      active -= 1;
+      harness.server.selected.add(fields.clazzId);
+      harness.inbox.publish({
+        code: 200,
+        data: { operationType: 1, clazzId: fields.clazzId },
+      });
+      return response(null, 200);
+    },
+  });
+  const engine = new SelectionEngine({
+    client: harness.server,
+    credentials: harness.credentials,
+    targets: classes.map((item, index) => ({
+      id: item.clazzId,
+      name: item.courseName,
+      priority: index + 1,
+      candidates: [{ clazzId: item.clazzId, clazzType: item.clazzType }],
+    })),
+    clock: new ServerClock(),
+    gateway: harness.gateway,
+    logger: (event) => harness.logs.push(event),
+    options: {
+      batchName: "2026-2027学年春季学期预选课",
+      queueWaitMs: 500,
+      statusPollMs: 20,
+      refreshBeforeOpenMs: 30,
+      gatewayOpenWaitMs: 20,
+      exhaustedCycleDelayMs: 20,
+    },
+  });
+
+  const report = await engine.run();
+
+  assert.equal(report.status, "completed");
+  assert.equal(submitted.length, 13);
+  assert.equal(maxActive, 10);
+  assert.deepEqual(
+    new Set(submitted.slice(0, 10).map((item) => item.clazzId)),
+    new Set(classes.slice(0, 10).map((item) => item.clazzId)),
+  );
+  assert.deepEqual(
+    submitted.slice(10).map((item) => item.clazzId),
+    classes.slice(10).map((item) => item.clazzId),
+  );
+  const firstBurstSpread =
+    Math.max(...submitted.slice(0, 10).map((item) => item.at)) -
+    Math.min(...submitted.slice(0, 10).map((item) => item.at));
+  assert.ok(
+    firstBurstSpread < 100,
+    `first burst spread was ${firstBurstSpread} ms`,
+  );
+});
+
+test("lost response waits for WebSocket result before considering a retry", async () => {
+  let calls = 0;
+  const harness = buildHarness({
+    classes: classCatalog,
+    onAdd(fields) {
+      calls += 1;
+      setTimeout(() => {
+        harness.server.selected.add(fields.clazzId);
+        harness.inbox.publish({
+          code: 200,
+          data: { operationType: 1, clazzId: fields.clazzId },
+        });
+      }, 12);
+      throw new TransportError("ETIMEDOUT");
+    },
+  });
+  const engine = engineFor({
+    ...harness,
+    targets: [
+      {
+        id: "course-b",
+        name: "课程乙",
+        priority: 1,
+        candidates: [{ clazzId: "b-primary", clazzType: "TJKC" }],
+      },
+    ],
+  });
+
+  const report = await engine.run();
+
+  assert.equal(report.status, "completed");
+  assert.equal(report.targets[0].confirmation, "websocket");
+  assert.equal(report.targets[0].attempts, 1);
+  assert.equal(calls, 1);
+});
+
+test("dropped request retries same class after the uncertain-result window", async () => {
+  let calls = 0;
+  const harness = buildHarness({
+    classes: classCatalog,
+    onAdd(fields) {
+      calls += 1;
+      if (calls === 1) throw new TransportError("ENETWORK");
+      setTimeout(() => {
+        harness.server.selected.add(fields.clazzId);
+        harness.inbox.publish({
+          code: 200,
+          data: { operationType: 1, clazzId: fields.clazzId },
+        });
+      }, 5);
+      return response(null, 200);
+    },
+  });
+  const engine = engineFor({
+    ...harness,
+    targets: [
+      {
+        id: "course-b",
+        name: "课程乙",
+        priority: 1,
+        candidates: [{ clazzId: "b-primary", clazzType: "TJKC" }],
+      },
+    ],
+  });
+
+  const report = await engine.run();
+  const addIds = harness.server.calls
+    .filter((item) => item.endpoint === "/elective/clazz/add")
+    .map((item) => item.fields.clazzId);
+
+  assert.equal(report.status, "completed");
+  assert.equal(report.targets[0].attempts, 2);
+  assert.deepEqual(addIds, ["b-primary", "b-primary"]);
+});

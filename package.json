@@ -1,0 +1,22 @@
+{
+  "name": "xsxk-course-bot",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Core scheduler for the SEU undergraduate course-selection API",
+  "bin": {
+    "xsxk": "./bin/xsxk.mjs"
+  },
+  "scripts": {
+    "capture": "node bin/capture-credentials.mjs",
+    "check": "node bin/xsxk.mjs check",
+    "start": "node bin/xsxk.mjs run",
+    "xsxk": "node bin/xsxk.mjs",
+    "test": "node --test",
+    "test:watch": "node --test --watch"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "license": "SEE LICENSE IN LICENSE"
+}
