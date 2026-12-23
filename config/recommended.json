@@ -2,7 +2,7 @@
   "options": {
     "batchName": "示例轮次（请替换）",
     "maxInFlight": 10,
-    "initialBurstSize": 10,
+    "initialBurstSize": 1,
     "launchIntervalMs": 50,
     "keepaliveIntervalMs": 60000,
     "queueWaitMs": 2500,
