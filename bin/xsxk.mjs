@@ -612,7 +612,9 @@ function eventLogger(targetNames, emit, showHuman) {
     } else if (event.type === "first_course_start") {
       humanLog(`首门试选：${targetNames.get(event.targetId) ?? event.targetId}，最多等待 ${event.windowMs} ms`);
     } else if (event.type === "first_course_release") {
-      humanLog(event.selected ? "首门已选中，开始其余课程" : "首门试选窗口结束，开始其余课程");
+      if (event.selected) humanLog("首门已选中，开始其余课程");
+      else if (event.reason === "queued") humanLog("首门已入队，立即启动其余课程，继续等待首门结果");
+      else humanLog("首门试选窗口结束，开始其余课程");
     } else if (event.type === "websocket_ready") {
       humanLog(event.opened ? "结果 WebSocket 已连接" : "WebSocket 暂未连接，将靠状态轮询兜底");
     } else if (event.type === "submit_result") {

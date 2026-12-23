@@ -587,7 +587,7 @@ async function runFirstCourseScenario({ offset, untilOpen, onAdd }) {
         harness.server.selected.add(id);
         inbox.publish({ code: 200, data: { operationType: 1, clazzId: id } });
       };
-      return onAdd(clazzId, submitted.length, confirm);
+      return onAdd(clazzId, submitted.length, confirm, inbox);
     },
   });
   harness.gateway.inbox = inbox;
@@ -621,26 +621,34 @@ async function runFirstCourseScenario({ offset, untilOpen, onAdd }) {
   return { submitted, logs: harness.logs };
 }
 
-test("positive offset starts only the first course until enrollment is confirmed", async () => {
+test("not-open keeps probing until the first course is confirmed", async () => {
+  let firstSentAt;
+  let retrySentAt;
   const { submitted, logs } = await runFirstCourseScenario({
     offset: 1560, untilOpen: 1100,
-    onAdd(id, attempt, confirm) {
-      if (attempt === 1) return response(null, 500, "不在选课时间内");
-      setTimeout(() => confirm(id), 20);
-      return response(null, 200, "已进入选课队列");
+    async onAdd(id, attempt, confirm) {
+      if (attempt === 1) {
+        // Simulate preparing the request before the HTTP client sends it.
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        const rejected = response(null, 500, "不在选课时间内");
+        firstSentAt = rejected.timing.startedAt;
+        return rejected;
+      }
+      if (attempt === 2) retrySentAt = Date.now();
+      confirm(id);
+      return response();
     },
   });
   assert.equal(logs.find((e) => e.type === "clock_calibrated").samples, 3);
   assert.deepEqual(submitted.map((s) => s.id), ["a-primary", "a-primary", "b-primary"]);
-  assert.ok(submitted[1].elapsed - submitted[0].elapsed >= 300);
-  assert.ok(submitted[2].elapsed >= submitted[1].elapsed + 15);
+  assert.ok(retrySentAt - firstSentAt >= 300);
   assert.ok(submitted[2].elapsed < 1260);
   assert.equal(logs.find((e) => e.type === "first_course_release").selected, true);
 });
 
-test("queue acknowledgement alone waits until local T minus lead without duplicating the first course", async () => {
+test("HTTP queue acknowledgement releases the next course before confirmation", async () => {
   const { submitted, logs } = await runFirstCourseScenario({
-    offset: 500, untilOpen: 50,
+    offset: 1560, untilOpen: 50,
     onAdd(id, _attempt, confirm) {
       if (id === "b-primary") {
         confirm("a-primary");
@@ -650,8 +658,51 @@ test("queue acknowledgement alone waits until local T minus lead without duplica
     },
   });
   assert.deepEqual(submitted.map((s) => s.id), ["a-primary", "b-primary"]);
-  assert.ok(submitted[1].elapsed >= 200);
-  assert.equal(logs.find((e) => e.type === "first_course_release").selected, false);
+  assert.ok(submitted[1].elapsed - submitted[0].elapsed < 200);
+  const releases = logs.filter((e) => e.type === "first_course_release");
+  assert.equal(releases.length, 1);
+  assert.equal(releases[0].reason, "queued");
+  assert.equal(releases[0].selected, false);
+  assert.ok(logs.findIndex((e) => e.type === "target_selected") > logs.indexOf(releases[0]));
+});
+
+test("matching WebSocket queue notice releases the schedule while HTTP is pending", async () => {
+  let httpReturned = false;
+  let releasedDuringRequest = false;
+  const { submitted, logs } = await runFirstCourseScenario({
+    offset: 1560, untilOpen: 50,
+    async onAdd(id, _attempt, confirm, inbox) {
+      if (id === "a-primary") {
+        inbox.publish({ code: 200, msg: "已进入抢课队列", data: { operationType: 1, clazzId: id } });
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        httpReturned = true;
+      } else {
+        releasedDuringRequest = !httpReturned;
+        confirm("a-primary");
+        confirm(id);
+      }
+      return response();
+    },
+  });
+  assert.equal(releasedDuringRequest, true);
+  assert.deepEqual(submitted.map((s) => s.id), ["a-primary", "b-primary"]);
+  assert.equal(logs.find((e) => e.type === "first_course_release").reason, "queued");
+});
+
+test("unrelated queue notice and not-open still wait for the fallback deadline", async () => {
+  const { submitted, logs } = await runFirstCourseScenario({
+    offset: 500, untilOpen: 50,
+    onAdd(id, attempt, confirm, inbox) {
+      if (attempt === 1) {
+        inbox.publish({ code: 200, msg: "已进入队列", data: { operationType: 1, clazzId: "other" } });
+        return response(null, 500, "尚未开始");
+      }
+      confirm(id);
+      return response();
+    },
+  });
+  assert.ok(submitted.find((s) => s.id === "b-primary").elapsed >= 200);
+  assert.equal(logs.find((e) => e.type === "first_course_release").reason, "deadline");
 });
 
 test("an offset below the lead skips the first-course window", async () => {
