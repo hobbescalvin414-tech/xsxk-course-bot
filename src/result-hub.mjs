@@ -10,9 +10,15 @@ export class ResultInbox {
   #now;
   #recent = new Map();
   #waiters = new Map();
+  #queueListeners = new Set();
 
   constructor({ now = Date.now } = {}) {
     this.#now = now;
+  }
+
+  onQueued(listener) {
+    this.#queueListeners.add(listener);
+    return () => this.#queueListeners.delete(listener);
   }
 
   publish(rawFrame) {
@@ -22,7 +28,10 @@ export class ResultInbox {
 
     const stamped = { ...result, receivedAt: this.#now() };
     // Queue progress is not a final reply and must not hide one in the cache.
-    if (stamped.kind === "queued") return stamped;
+    if (stamped.kind === "queued") {
+      for (const listener of this.#queueListeners) listener(stamped);
+      return stamped;
+    }
     const history = this.#recent.get(stamped.clazzId) ?? [];
     history.push(stamped);
     if (history.length > 20) history.splice(0, history.length - 20);

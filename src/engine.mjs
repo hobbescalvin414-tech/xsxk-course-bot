@@ -539,27 +539,39 @@ export class SelectionEngine {
       if (this.#options.firstCourseIntervalMs > 0 && probeEnd > dispatchBase &&
           pendingTargets.length > 1 && pendingTargets[0].target === this.#targets[0]) {
         const first = pendingTargets.shift();
-        const probe = { end: probeEnd, next: dispatchBase };
+        const queued = Promise.withResolvers();
+        const probe = { end: probeEnd, next: dispatchBase, onQueued: queued.resolve };
         await this.#clock.waitUntil(dispatchBase, { signal: runSignal });
         this.#log("first_course_start", {
           targetId: first.target.id, windowMs: Math.max(0, probeEnd - this.#clock.now()),
+        });
+        const unsubscribe = this.#gateway.inbox.onQueued?.((frame) => {
+          if (frame.clazzId === probe.clazzId) probe.onQueued();
         });
         const runner = this.#runTarget({
           ...first, dispatchAt: dispatchBase, closeAt, signal: runSignal, probe,
         });
         pendingRunners.push(runner);
         const timer = new AbortController();
+        let reason;
         try {
           const deadline = this.#clock.waitUntil(probeEnd, {
             signal: AbortSignal.any([runSignal, timer.signal]), spinWindowMs: 0,
-          });
-          await Promise.race([runner, deadline]);
-          if (first.runtime.status !== "selected") await deadline;
+          }).then(() => "deadline");
+          // Admission opens the remaining schedule. Only the original runner
+          // can confirm enrollment, and it keeps waiting for the final result.
+          reason = await Promise.race([
+            queued.promise.then(() => "queued"),
+            runner.then(() => first.runtime.status === "selected" ? "selected" : deadline),
+            deadline,
+          ]);
         } finally {
+          unsubscribe?.();
           timer.abort();
         }
         dispatchBase = this.#clock.now();
-        this.#log("first_course_release", { selected: first.runtime.status === "selected" });
+        probe.end = probe.next = dispatchBase;
+        this.#log("first_course_release", { reason, selected: first.runtime.status === "selected" });
       }
 
       for (let index = 0; index < pendingTargets.length; index += 1) {
@@ -776,6 +788,7 @@ export class SelectionEngine {
             }
             submittedAt ??= this.#clock.now();
             if (probe && this.#clock.now() < probe.end) {
+              probe.clazzId = candidate.clazzId;
               probe.next = this.#clock.now() + this.#options.firstCourseIntervalMs;
             }
             runtime.attempts += 1;
@@ -784,10 +797,16 @@ export class SelectionEngine {
               fields,
               { signal, timeoutMs: this.#options.submitTimeoutMs },
             );
+            // The HTTP client timestamps dispatch after preparing credentials and headers.
+            if (probe && this.#clock.now() < probe.end && Number.isFinite(response?.timing?.startedAt)) {
+              const sentAt = response.timing.startedAt + this.#clock.offsetMs;
+              probe.next = Math.max(probe.next, sentAt + this.#options.firstCourseIntervalMs);
+            }
             action = classifyAddResponse(response);
             if (this.#gateway.inbox.peek?.(candidate.clazzId, submittedAt)?.kind === "success") {
               return { kind: "selected", confirmation: "websocket" };
             }
+            if (probe && action.kind === "queued") probe.onQueued();
             break;
           } catch (error) {
             if (isAbort(error, signal) || !(error instanceof TransportError) ||
