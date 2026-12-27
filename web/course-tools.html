@@ -1,0 +1,374 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>东南大学 · 课程查询工作台</title>
+<style>
+  :root { color-scheme:light; font-family:"Microsoft YaHei","Segoe UI",sans-serif; color:#142438; background:#f0f4f8; }
+  * { box-sizing:border-box; }
+  body { margin:0; }
+  header { background:#102b45; color:white; padding:26px max(24px,calc((100vw - 1150px)/2)); display:flex; align-items:center; justify-content:space-between; gap:16px; }
+  h1 { margin:0; font-size:24px; font-weight:650; letter-spacing:.02em; }
+  header p { margin:8px 0 0; color:#c1d4e7; font-size:13px; }
+  #mode { background:#e4edf5; color:#19364f; border-radius:999px; padding:7px 12px; font-weight:600; font-size:13px; white-space:nowrap; }
+  main { max-width:1150px; padding:24px; margin:auto; display:grid; grid-template-columns:minmax(0,1fr) 320px; gap:18px; }
+  .card { background:#fff; border:1px solid #d9e3ec; border-radius:12px; box-shadow:0 2px 8px #233d5710; padding:22px; }
+  .tabs { display:flex; gap:6px; margin-bottom:20px; border-bottom:1px solid #dfe7ee; padding-bottom:10px; flex-wrap:wrap; }
+  button { cursor:pointer; border:0; border-radius:7px; background:#1766a3; color:#fff; padding:10px 16px; font-family:inherit; font-size:14px; font-weight:600; }
+  button:hover { background:#0f5083; }
+  button:disabled { opacity:.5; cursor:wait; }
+  .tab { color:#3e556c; background:#eef3f8; font-weight:500; padding:9px 13px; }
+  .tab.active { background:#dcecf9; color:#145584; font-weight:650; }
+  .pane[hidden] { display:none; }
+  h2 { margin:0 0 14px; font-size:19px; }
+  h3 { font-size:15px; margin:0 0 10px; }
+  label { display:block; font-size:13px; font-weight:600; margin:14px 0 6px; color:#304c63; }
+  input,textarea,select { width:100%; border:1px solid #c9d7e3; border-radius:7px; padding:10px; font:inherit; color:#142438; background:#fff; }
+  textarea { min-height:105px; resize:vertical; font-family:Consolas,"Microsoft YaHei",monospace; font-size:13px; }
+  .muted { color:#61758a; font-size:13px; line-height:1.7; margin:8px 0 16px; }
+  .row { display:flex; align-items:end; gap:12px; flex-wrap:wrap; }
+  .row > div { flex:1 1 150px; }
+  .actions { display:flex; align-items:center; gap:10px; margin-top:14px; }
+  .divider { height:1px; background:#e4ebf1; margin:20px 0; }
+  .out { margin-top:18px; overflow:auto; }
+  table { width:100%; border-collapse:collapse; font-size:12px; }
+  th,td { text-align:left; padding:10px 7px; border-bottom:1px solid #e0e8ef; }
+  th { color:#526b81; background:#f2f6fa; font-weight:600; }
+  .good { color:#147855;font-weight:650; }
+  .bad { color:#ac362e;font-weight:650; }
+  .status { font-size:13px; color:#3d566b; margin-top:10px; white-space:pre-wrap; }
+  .clock { font-size:27px; font-weight:650; font-variant-numeric:tabular-nums; margin:14px 0 8px; }
+  .mono { font-variant-numeric:tabular-nums; }
+  #countdown { font-size:34px; font-weight:650; color:#14669f; margin:18px 0; font-variant-numeric:tabular-nums; }
+  .log { background:#f2f6fa; border-radius:8px; padding:12px; font-size:13px; line-height:1.6; min-height:76px; white-space:pre-wrap; }
+  @media(max-width:800px) { main { grid-template-columns:1fr; padding:12px; } header { padding:18px 14px; } h1 { font-size:19px; } }
+</style>
+</head>
+<body>
+<header>
+<div><h1>东南大学 · 课程查询工作台</h1><p>服务器校时、教学班核对和实验班信息</p></div><span id="mode">连接中</span>
+</header>
+<main>
+<section class="card">
+  <nav class="tabs">
+    <button class="tab active" data-pane="courses">课程查询</button>
+    <button class="tab" data-pane="labs">实验子班</button>
+    <button class="tab" data-pane="clock-pane">约定时间</button>
+    <button class="tab" data-pane="simulation">流程模拟</button>
+    <button class="tab" data-pane="original">现有选课任务</button>
+  </nav>
+  <div class="pane" id="courses">
+    <h2>指定教学班查询</h2>
+    <p class="muted">每行一个教学班，依次填写课程类别、课程编号和教学班编号，以竖线或空格分隔。</p>
+    <label for="courseTargets">目标教学班</label>
+    <textarea id="courseTargets" placeholder="TJKC | 课程编号 | 教学班编号"></textarea>
+    <div class="actions"><button id="preview">查询当前状态</button><span class="status" id="courseStatus"></span></div>
+    <div class="out" id="courseResult"></div>
+  </div>
+  <div class="pane" id="labs" hidden>
+    <h2>实验子班列表</h2>
+    <p class="muted">填写理论教学班，查询系统返回的实际实验子班、容量、时间与已选状态。</p>
+    <label for="labTarget">理论教学班</label>
+    <input id="labTarget" placeholder="TJKC | 课程编号 | 教学班编号">
+    <div class="actions"><button id="labQuery">查询实验班</button><span class="status" id="labStatus"></span></div>
+    <div class="out" id="labResult"></div>
+  </div>
+  <div class="pane" id="clock-pane" hidden>
+    <h2>服务器时间倒计时</h2>
+    <p class="muted">时间按北京时间输入。倒计时根据校准后的服务器时间显示。</p>
+    <label for="agreedAt">约定时间</label>
+    <input id="agreedAt" type="datetime-local" step="1">
+    <div class="actions"><button id="timerStart">开始倒计时</button></div>
+    <div id="countdown">--:--:--</div>
+    <p id="timerMessage" class="status"></p>
+  </div>
+  <div class="pane" id="simulation" hidden>
+    <h2>自动交接与持续监控 · 本地模拟</h2>
+    <p class="muted">所有请求、座位变化与服务器反馈均在独立虚拟环境中模拟。</p>
+    <label for="simMode">模拟模式</label>
+    <select id="simMode"><option value="handoff">自动课程交接</option><option value="watch">持续余量监控</option><option value="hybrid">周期试选 + 余量监控</option></select>
+    <div id="handoffSettings">
+      <label for="handoffAt">约定退选时间（北京时间）</label>
+      <input id="handoffAt" type="datetime-local" step="1">
+      <label for="includeLab"><input id="includeLab" type="checkbox" style="width:auto;margin-right:8px">包含实验子班（配对选课、联动退选）</label>
+      <div class="row">
+        <div><label for="windowBeforeMs">约定时间前窗口 (ms)</label><input id="windowBeforeMs" type="number" min="0" value="1000"></div>
+        <div><label for="windowAfterMs">约定时间后窗口 (ms)</label><input id="windowAfterMs" type="number" min="0" value="3000"></div>
+        <div><label for="maxRequests">虚拟发送次数上限</label><input id="maxRequests" type="number" min="1" value="20"></div>
+      </div>
+    </div>
+    <div id="watchSettings" hidden>
+      <div class="row">
+        <div><label for="releaseMs">虚拟释放时刻 (ms)</label><input id="releaseMs" type="number" min="0" value="2500"></div>
+        <div><label for="watchScanMs">虚拟余量监测间隔 (ms)</label><input id="watchScanMs" type="number" min="1" value="1500"></div>
+        <div><label for="watchMaxRequests">每个虚拟目标请求次数上限</label><input id="watchMaxRequests" type="number" min="1" value="20"></div>
+      </div>
+      <div id="hybridSettings" hidden>
+        <label for="probeMs">虚拟周期试选间隔 (ms)</label>
+        <input id="probeMs" type="number" min="1" value="3000">
+      </div>
+      <label for="releaseTimes">多课程释放时刻（逗号分隔）</label>
+      <input id="releaseTimes" placeholder="例如 1000, 2500, 5000">
+      <label for="labReleaseTimes">实验子班虚拟释放时刻</label>
+      <input id="labReleaseTimes" placeholder="与目标逐项对应，例如 2000, -, 6000">
+      <p class="muted">使用 - 表示该门课没有实验班；只有理论班和实验班均有余量时才触发配对监测请求。</p>
+      <p class="muted">监控会持续运行，直到点击停止。每门目标达到请求上限后依然显示监测状态。</p>
+    </div>
+    <label for="scanMs">虚拟连续发送间隔 (ms)</label>
+    <input id="scanMs" type="number" min="1" value="100">
+    <details>
+      <summary style="margin-top:16px;color:#35526b;font-size:14px;cursor:pointer">高级模拟参数</summary>
+      <div class="row">
+        <div><label for="senderSkew">出课端本地时差 (ms)</label><input id="senderSkew" type="number" value="1200"></div>
+        <div><label for="receiverSkew">接课端本地时差 (ms)</label><input id="receiverSkew" type="number" value="-800"></div>
+        <div><label for="rttMs">网络 RTT (ms)</label><input id="rttMs" type="number" min="0" value="40"></div>
+      </div>
+      <div class="row">
+        <div><label for="asymmetryMs">单向延迟差 (ms)</label><input id="asymmetryMs" type="number" value="0"></div>
+        <div><label for="dropQueueMs">退选队列延迟 (ms)</label><input id="dropQueueMs" type="number" min="0" value="200"></div>
+        <div><label for="addQueueMs">选课确认延迟 (ms)</label><input id="addQueueMs" type="number" min="0" value="500"></div>
+      </div>
+      <div class="row">
+        <div><label for="retryCount">临时错误次数</label><input id="retryCount" type="number" min="0" value="0"></div>
+        <div><label id="competitionLabel" for="competitorMs">虚拟竞争者相对约定时刻 (ms)</label><input id="competitorMs" type="number" placeholder="留空表示无竞争"></div>
+        <div><label for="competitionSeat">竞争座位类型</label><select id="competitionSeat"><option value="theory">理论教学班</option><option value="lab">实验子班</option></select></div>
+      </div>
+    </details>
+    <div class="actions"><button id="simulate">运行模拟</button><button id="stopSimulation" hidden>停止持续监控</button><span id="simStatus" class="status"></span></div>
+    <p id="simWindow" class="status"></p>
+    <p id="simClocks" class="status"></p>
+    <div id="simSummary" class="out"></div>
+    <div id="simResult" class="out"></div>
+  </div>
+
+  <div class="pane" id="original" hidden>
+    <h2>现有选课任务</h2>
+    <p class="muted">查询现有命令行任务和计划状态。</p>
+    <button id="originalQuery">查看状态</button>
+    <div class="log" id="originalResult">尚未查询</div>
+  </div>
+</section>
+<aside class="card">
+  <h2>服务器时钟</h2>
+  <div id="serverTime" class="clock">--:--:--</div>
+  <div id="offset" class="status mono">尚未校准</div>
+  <div class="divider"></div>
+  <label for="campus">校区编号</label>
+  <input id="campus" value="2">
+  <div class="actions"><button id="calibrate">校准服务器时间</button></div>
+  <div id="clockStatus" class="status"></div>
+  <div class="divider"></div>
+  <h3>当前轮次</h3><div id="batchName" class="status">尚未查询</div>
+  <div class="divider"></div>
+  <h3>运行方式</h3><p class="muted">登录沿用原项目的浏览器登录流程。查询由本页按钮发起。</p>
+</aside>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let offsetMs = null;
+let reminder = null;
+const labels = { available:"有余量", selected:"已选", full:"已满", missing:"未找到", conflict:"冲突", restricted:"限制", unavailable:"不可用", unknown:"待核对" };
+document.querySelectorAll(".tab").forEach(button => button.addEventListener("click", () => {
+  document.querySelectorAll(".tab").forEach(tab => tab.classList.toggle("active", tab === button));
+  document.querySelectorAll(".pane").forEach(pane => pane.hidden = pane.id !== button.dataset.pane);
+}));
+function parse(text) {
+  return text.trim().split(/\n/).filter(x=>x.trim()).map(line => {
+    const parts=line.trim().split(/\s*\|\s*|\s+/);
+    if(parts.length!==3) throw Error("每行需要填写课程类别、课程编号、教学班编号");
+    const [clazzType,courseCode,clazzId]=parts;
+    return {clazzType,courseCode,clazzId};
+  });
+}
+async function request(url, body) {
+  const options=body === undefined ? {} : { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body) };
+  const response=await fetch(url, options);
+  const data=await response.json();
+  if(!response.ok) throw Error(data.error || "请求失败");
+  if(data.batch) $("batchName").textContent=data.batch.name;
+  return data;
+}
+function renderTable(container, headers, rows) {
+  container.replaceChildren();
+  const table=document.createElement("table");
+  const header=document.createElement("tr");
+  for(const title of headers){const cell=document.createElement("th");cell.textContent=title;header.append(cell);}
+  table.append(header);
+  for(const row of rows){const tr=document.createElement("tr");for(const value of row){const cell=document.createElement("td");cell.textContent=value??"—";tr.append(cell);}table.append(tr);}
+  container.append(table);
+}
+async function busy(button,status,action,successText="查询完成"){
+  button.disabled=true;
+  if(status)status.textContent="查询中…";
+  try{await action();if(status)status.textContent=successText;}
+  catch(error){if(status)status.textContent=error.message;}
+  finally{button.disabled=false;}
+}
+$("preview").onclick=()=>busy($("preview"),$("courseStatus"),async()=>{
+  const data=await request("/api/preview",{campus:$("campus").value,targets:parse($("courseTargets").value)});
+  renderTable($("courseResult"),["课程","教学班","教师","容量/已选","状态"],data.result.map(item=>[
+    item.course?.courseName??item.target.courseCode,item.target.clazzId,item.course?.teacher,
+    item.course?String(item.course.capacity)+"/"+String(item.course.selectedCount):"—",
+    item.selected?"已选":labels[item.availability]??item.availability,
+  ]));
+});
+$("labQuery").onclick=()=>busy($("labQuery"),$("labStatus"),async()=>{
+  const data=await request("/api/labs",{campus:$("campus").value,targets:parse($("labTarget").value)});
+  if(!data.labs.length){$("labResult").textContent="该理论教学班没有实验子班。";return;}
+  renderTable($("labResult"),["实验班编号","教师","容量/已选","时间","状态"],data.labs.map(x=>[
+    x.clazzId,x.teacher,String(x.capacity)+"/"+String(x.selectedCount),x.scheduleText,x.enrolled?"已选":labels[x.availability]??x.availability
+  ]));
+});
+$("calibrate").onclick=()=>busy($("calibrate"),$("clockStatus"),async()=>{
+  const data=await request("/api/clock",{campus:$("campus").value});
+  offsetMs=data.clock.offsetMs;
+  $("offset").textContent="偏差 "+offsetMs+" ms · RTT "+data.clock.roundTripMs+" ms · "+data.clock.samples+" 次采样";
+});
+$("originalQuery").onclick=()=>busy($("originalQuery"),null,async()=>{
+  try{
+    const data=await request("/api/original");
+    $("originalResult").textContent="任务："+(data.running?data.phase||"运行中":"空闲")+"\n轮次："+(data.plan?.batch??"无")+"\n课程："+(data.plan?.targets??0)+" 门，候选："+(data.plan?.candidates??0)+" 个\n计划已导入："+(data.plan?.imported?"是":"否");
+  }catch(error){$("originalResult").textContent=error.message;}
+});
+$("timerStart").onclick=()=>{
+  if(offsetMs===null){$("timerMessage").textContent="请先校准服务器时间。";return;}
+  const value=$("agreedAt").value;
+  if(!value){$("timerMessage").textContent="请输入完整的约定时间。";return;}
+  const parsed=Date.parse((value.length===16?value+":00":value)+"+08:00");
+  if(!Number.isFinite(parsed)){ $("timerMessage").textContent="时间格式无效。"; return; }
+  reminder=parsed;
+  $("timerMessage").textContent="倒计时已开始";
+};
+$("handoffAt").value=new Date(Date.now()+9*60*60*1000).toISOString().slice(0,19);
+let simulationPoll=null;
+let simulationPolling=false;
+function updateSimulationMode(){
+  const mode=$("simMode").value;
+  const handoff=mode==="handoff";
+  $("handoffSettings").hidden=!handoff;
+  $("watchSettings").hidden=handoff;
+  $("hybridSettings").hidden=mode!=="hybrid";
+  $("competitionLabel").textContent=handoff?"虚拟竞争者相对约定时刻 (ms)":"虚拟竞争者出现时刻 (ms)";
+  $("simulate").textContent=handoff?"运行交接模拟":"启动持续监控";
+}
+$("simMode").onchange=updateSimulationMode;
+const states={selected:"已确认选中",expired:"未获得座位",unconfirmed:"尚未确认",
+  waiting:"监控中",burst:"连续发送中",limit_reached:"达到上限，仍在监测",
+  awaiting_confirmation:"等待已有请求",stopped:"已手动停止"};
+const labStatus=item=>item.lab?item.lab.id+" · "+(item.lab.receiverSelected?"已确认":item.lab.available?"有余量":"无余量"):"—";
+const stopped={success_feedback:"获得成功反馈",max_requests:"达到次数上限",window_end:"发送窗口结束",manual_stop:"手动停止"};
+function renderSimulation(result){
+  if(result.status==="idle")return;
+  const calibration=side=>"校时修正 "+side.offsetMs+" ms，剩余时差 "+side.residualMs+" ms";
+  $("simClocks").textContent=(result.clock.sender?"出课端："+calibration(result.clock.sender)+"\n":"")+"接课端："+calibration(result.clock.receiver);
+  if(result.mode==="handoff"){
+    $("simWindow").textContent="约定："+result.agreedTime+"\n虚拟发送窗口："+result.sendWindow.from+" 至 "+result.sendWindow.to+"\n发送间隔："+result.sendWindow.intervalMs+" ms · 上限："+result.sendWindow.maxRequests;
+    renderTable($("simSummary"),["虚拟教学班","配对实验班","提交次数","释放时间（北京时间）","确认时间（北京时间）","停止发送原因","结果"],result.results.map(item=>[
+      item.id,labStatus(item),item.attempts,item.releaseServerTime,item.selectedServerTime,stopped[item.stopSendingReason]??"—",states[item.status]??item.status
+    ]));
+    renderTable($("simResult"),["服务器时间（北京时间）","相对约定 (ms)","实验班","事件"],result.events.map(x=>[x.serverTime,x.relativeToAgreedMs,x.testClazzId,x.event]));
+    $("simStatus").textContent="模拟完成";
+    return;
+  }
+  const active=result.status==="running"||result.status==="stopping";
+  $("simWindow").textContent="运行 "+(result.elapsedMs/1000).toFixed(1)+" 秒 · 监测间隔 "+result.scanIntervalMs+" ms · 发送间隔 "+result.sendIntervalMs+" ms · 每门上限 "+result.maxRequests+(result.probeIntervalMs?" · 周期试选 "+result.probeIntervalMs+" ms":"");
+  $("simMode").disabled=active;
+  $("simulate").disabled=active;
+  $("stopSimulation").hidden=result.status!=="running";
+  $("simStatus").textContent=result.status==="running"?(result.allSelected?"全部虚拟目标已选，监控保持运行":"持续监控中"):result.status==="stopping"?"停止发送，等待已提交请求":"监控已停止";
+  renderTable($("simSummary"),["虚拟教学班","配对实验班","扫描次数","累计请求","周期试选","连续发送","待确认","结果"],result.results.map(item=>[
+    item.id,labStatus(item),item.scanCount,item.attempts,item.probes,item.burstAttempts,item.outstanding,states[item.status]??item.status
+  ]));
+  renderTable($("simResult"),["虚拟时间 (ms)","虚拟教学班","实验班","事件"],result.events.map(x=>[x.at,x.courseId,x.testClazzId,x.event]));
+}
+function stopPolling(){
+  if(simulationPoll!==null)clearInterval(simulationPoll);
+  simulationPoll=null;
+}
+async function pollSimulation(){
+  if(simulationPolling)return;
+  simulationPolling=true;
+  try{
+    const result=await request("/api/simulate/watch/status");
+    if(result.status==="running"||result.status==="stopping"){
+      $("simMode").value=result.mode;updateSimulationMode();renderSimulation(result);
+    }else{
+      if(result.status==="stopped"&&simulationPoll!==null)renderSimulation(result);
+      if(result.status==="idle"){
+        $("simMode").disabled=false;$("simulate").disabled=false;$("stopSimulation").hidden=true;
+        $("simStatus").textContent="当前没有持续监控任务";
+      }
+      stopPolling();
+    }
+  }catch(error){$("simStatus").textContent="状态查询失败，正在重试："+error.message;}
+  finally{simulationPolling=false;}
+}
+function beginPolling(){stopPolling();simulationPoll=setInterval(pollSimulation,300);}
+$("simulate").onclick=async()=>{
+  const button=$("simulate");button.disabled=true;$("simStatus").textContent="启动中…";
+  try{
+    const mode=$("simMode").value;
+    const config={
+      mode, senderClockSkewMs:Number($("senderSkew").value),
+      receiverClockSkewMs:Number($("receiverSkew").value), roundTripMs:Number($("rttMs").value),
+      clockAsymmetryMs:Number($("asymmetryMs").value), dropQueueMs:Number($("dropQueueMs").value),
+      selectionQueueMs:Number($("addQueueMs").value), transientFailures:Number($("retryCount").value), competitionSeat:$("competitionSeat").value,
+    };
+    if(mode==="handoff"){
+      config.intervalMs=Number($("scanMs").value);config.handoffAt=$("handoffAt").value;config.includeLab=$("includeLab").checked;
+      config.windowBeforeMs=Number($("windowBeforeMs").value);
+      config.windowAfterMs=Number($("windowAfterMs").value);
+      config.maxRequests=Number($("maxRequests").value);
+      if($("competitorMs").value!=="")config.competitionOffsetMs=Number($("competitorMs").value);
+      renderSimulation(await request("/api/simulate",config));button.disabled=false;return;
+    }
+    config.releaseAfterMs=Number($("releaseMs").value);
+    config.scanIntervalMs=Number($("watchScanMs").value);
+    config.sendIntervalMs=Number($("scanMs").value);
+    config.probeIntervalMs=Number($("probeMs").value);
+    config.maxRequests=Number($("watchMaxRequests").value);
+    if($("competitorMs").value!=="")config.competitionAtMs=Number($("competitorMs").value);
+    if($("releaseTimes").value.trim()){
+      const values=$("releaseTimes").value.trim().split(/[,，]/);
+      if(values.some(x=>!x.trim()))throw Error("多课程释放时刻格式无效");
+      config.releaseTimes=values.map(x=>Number(x.trim()));
+    }
+    if($("labReleaseTimes").value.trim()){
+      const values=$("labReleaseTimes").value.trim().split(/[,，]/).map(x=>x.trim());
+      if(values.some(x=>!x))throw Error("实验班释放时刻格式无效");
+      config.labReleaseTimes=values.map(x=>x==="-"?null:Number(x));
+    }
+    renderSimulation(await request("/api/simulate/watch/start",config));beginPolling();
+  }catch(error){$("simStatus").textContent=error.message;button.disabled=false;}
+};
+$("stopSimulation").onclick=async()=>{
+  try{
+    renderSimulation(await request("/api/simulate/watch/stop",{}));await pollSimulation();
+  }catch(error){$("simStatus").textContent=error.message;}
+};
+request("/api/simulate/watch/status").then(result=>{
+  if(result.status==="running"||result.status==="stopping"){
+    $("simMode").value=result.mode;updateSimulationMode();renderSimulation(result);beginPolling();
+  }
+}).catch(error=>{$("simStatus").textContent=error.message;beginPolling();});
+
+function tick(){
+  if(offsetMs!==null){
+    const now=Date.now()+offsetMs;
+    $("serverTime").textContent=new Date(now).toLocaleTimeString("zh-CN",{timeZone:"Asia/Shanghai",hour12:false});
+    if(reminder!==null){
+      const seconds=Math.max(0,Math.ceil((reminder-now)/1000));
+      $("countdown").textContent=[Math.floor(seconds/3600),Math.floor(seconds/60)%60,seconds%60].map(x=>String(x).padStart(2,"0")).join(":");
+      if(!seconds){$("timerMessage").textContent="约定时间已到。";reminder=null;}
+    }
+  }
+}
+setInterval(tick,200);
+request("/api/status").then(data=>{
+  $("mode").textContent=data.school?"校园网查询":"模拟数据";
+  if(!data.school){$("courseTargets").value="TJKC | DEMO101 | DEMO-01";$("labTarget").value="TJKC | DEMO101 | DEMO-01";}
+}).catch(error=>$("mode").textContent=error.message);
+</script>
+</body>
+</html>
