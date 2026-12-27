@@ -2,6 +2,8 @@
 
 接到选课相关请求时，先阅读 [项目选课技能](.agents/skills/xsxk-course-selection/SKILL.md)。在仓库根目录执行命令。用户可以直接说「帮我准备本学期的选课计划，先核对，不提交」。
 
+涉及课程查询工作台、服务器校时、实验子班查询、课程交接、持续余量监控、混合模式或受控真实验证时，另读[课程工作台技能](.agents/skills/xsxk-course-tools/SKILL.md)及其链接的使用说明。
+
 ## 首次接手
 
 1. 用 `node --version` 检查 Node.js 22 或更高版本。命令行只使用 Node 内置模块，无需安装 npm 依赖。登录使用 Chrome 或 Edge。可选的 Windows 优先级窗口还需 Python 和 PyQt5。

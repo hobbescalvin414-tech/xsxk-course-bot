@@ -2,6 +2,8 @@
 
 ## 课程查询工作台
 
+查看[完整使用说明](docs/课程工作台使用说明.md)与[Agent Skill](.agents/skills/xsxk-course-tools/SKILL.md)。
+
 项目目录中运行：
 
     npm run course-tools
